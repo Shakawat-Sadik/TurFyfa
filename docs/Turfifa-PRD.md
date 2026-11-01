@@ -12,8 +12,8 @@
 
 ## 0. Document Conventions
 
-> [!WARNING]
-> **SCIC/COURSE-DRIVEN — REVIEW FOR REMOVAL:** Any block marked with this callout is intentionally retained as written for assignment/rubric/submission alignment, but should be reviewed later to decide whether it belongs in the long-term Turfifa product spec.
+- **`[REQUIRED]`** — core scope, shipped in Phase 1 (§15).
+- **`[EXTENSION]`** — post-launch scope, built in Phases 2–3 (§15).
 
 ---
 
@@ -50,10 +50,7 @@ turfifa/
 └── docs/
 ```
 
-> [!WARNING]
-> **SCIC/COURSE-DRIVEN — REVIEW FOR REMOVAL:** The single-repo rationale below is explicitly tied to grader/submission handling.
-
-Graders receive one repository link containing both frontend and backend, satisfying the submission requirement.
+A single repository holds both frontend and backend, so one clone gives a contributor the whole system and cross-cutting changes land in one PR.
 
 ### 1.3 Frontend — `apps/web`
 
@@ -69,15 +66,12 @@ Graders receive one repository link containing both frontend and backend, satisf
 
 ### 1.4 Backend — `apps/api` (NestJS)
 
-> [!WARNING]
-> **SCIC/COURSE-DRIVEN — REVIEW FOR REMOVAL:** The SCIC-13 references and "mandated" transport/auth wording below are preserved for assignment compliance traceability and may not all be core product constraints.
-
 - **Runtime:** NestJS 11 on Node.js 22 with the Fastify adapter, TypeScript strict.
-- **Database:** PostgreSQL 16 on **Supabase**, used strictly as a Postgres host — not its Auth, not its Storage, not its auto-generated REST API. Auth is hand-rolled JWT (SCIC-13 §4 requires exactly that), media is Cloudinary, all access is via Prisma. Supabase's own `auth`/`storage` schemas are untouched; Prisma manages only `public`.
-- **ORM:** Prisma 6, owned by `packages/db`. Dual connection URLs — pooler for queries, direct for migrations (SCIC-13 §1.4).
+- **Database:** PostgreSQL 16 on **Supabase**, used strictly as a Postgres host — not its Auth, not its Storage, not its auto-generated REST API. Auth is hand-rolled JWT, media is Cloudinary, all access is via Prisma. Supabase's own `auth`/`storage` schemas are untouched; Prisma manages only `public`.
+- **ORM:** Prisma 6, owned by `packages/db`. Dual connection URLs — pooler for queries, direct for migrations.
 - **Cache, queues, pub/sub:** Redis (Upstash or Railway). One dependency, three jobs: cache store, BullMQ backing store, and the Redis Streams bus feeding `apps/realtime`.
-- **Auth:** `@nestjs/jwt` + bcrypt, refresh-token rotation with reuse detection (SCIC-13 §4).
-- **API surfaces:** REST at `/api/*` (mandated, public, webhook-facing) and tRPC at `/trpc/*` (the app's own authenticated screens). Both are thin transports over one service layer.
+- **Auth:** `@nestjs/jwt` + bcrypt, refresh-token rotation with reuse detection.
+- **API surfaces:** REST at `/api/*` (public, webhook-facing) and tRPC at `/trpc/*` (the app's own authenticated screens). Both are thin transports over one service layer.
 - **Payments:** dual-gateway — SSLCommerz (server-validated IPN + refund API, domestic methods) and Stripe (`stripe-node` SDK, Payment Intents, Refunds API, webhook signature verification, international cards). Both gateways share one refund-gated state machine (§6.4); the gateway field on the contract is the only branch point.
 - **Media:** Cloudinary signed uploads; the API secret never reaches the browser.
 
@@ -149,9 +143,10 @@ The second half is what separates it from a generic booking app. Anyone can list
 - **Role-based execution** — strict RBAC across Player (buyer), Turf Manager (seller), and System Admin, enforced server-side and mirrored client-side only for UX.
 - **Discovery and booking** — search, filter, and book by surface type, location, price, availability, and automated time-of-day classification.
 - **Booking integrity** — a slot sells exactly once, under concurrency, with payment and refund rules gating every state transition.
-- **Fair matchmaking** — reliability enforced through short-notice contract-drop penalties and automatic admin escalation.
-- **Dynamic inventory yield** — managers mass-generate slot grids, edit rows inline, and run promotional pricing.
-- **Data-driven dashboards** — Recharts visualisations for booking habits, seasonal spend, revenue curves, and match performance.
+- **Fair matchmaking** — reliability enforced through short-notice drop-out penalties and automatic admin escalation.
+- **Verified match records** — captains report results, teammates vote to accept them, and only accepted results move player stats. Unverified results add only as +1 to "Played for fun", visible but do not affect the ratings.
+- **Dynamic inventory yield** — managers set a weekly schedule once, the slot calendar fills itself, and prices, promos, and closures are edited inline.
+- **Data-driven dashboards** — Recharts visualisations for booking habits, seasonal spend, revenue curves, and match performance.  Managers can see which hours are dead, which slots are selling, and which promos are working. Also, they can export their booking history to a CSV for offline accounting. Flexibility with optional webhooks to get notification in their own systems of bookings, cancellations, and refunds.
 - **End-to-end type safety** — one schema definition, verified by the compiler from Postgres column to React prop.
 - **Operational visibility** `[EXTENSION]` — the system explains itself under load through traces, metrics, and a queue dashboard.
 
@@ -173,18 +168,15 @@ The second half is what separates it from a generic booking app. Anyone can list
 
 - **Role-based registration** — built with shadcn/ui form primitives, validated by the Zod schema shared with the server. Role selection (Player / Turf Manager) branches the onboarding flow.
   - _Preferred payment vectors:_ multi-select over bKash, Nagad, Upay, Others. Checking "Others" reveals a free-text field. Actual routing happens inside SSLCommerz's hosted checkout, so this is stored as a **display preference**, not a payment router.
-  - _Base position array:_ select 1–3 positions from standard football tags (ST, CAM, CB, GK, …). The primary pick becomes the preferred position tag.
+  - _Base position array:_ select 1–3 positions from ST, CF, LW, RW, LM, RM, CAM, CM, CDM, CB, LB, RB, GK. The profile orders best 3 of them by rating (Epic 10), and the player can lock one as their preferred position.
 
 - **Locked parameter rating system.** Players define six baseline attributes at registration: Attack (ATT), Passing (PAS), Strength/Stamina (STA), Speed (SPE), Technical/Dribbling (TEC), Defense (DEF).
-  - _Gatekeeper range rule:_ self-assigned values are capped at **40–95**. An attribute reaches up to **100** only after accumulating **10 unique verified endorsements** from matches actually played.
-  - _Modification prevention:_ once committed, values freeze. A late submission attempt returns an explicit warning directing the user to file an admin adjustment dispute. Server-side, `PATCH /api/players/:id` rejects any attempt to write `PlayerAttribute.value` post-commit — the freeze is enforced in the service, not just hidden in the UI.
+  - _Gatekeeper range rule:_ self-assigned values are capped at **40–95**. From then on, teammates' endorsements move the numbers (Epic 10), and an attribute can rise above 95 only when at least **10 different players** have rated it above 95 in matches actually played.
+  - _Modification prevention:_ the player can change their self-ratings as often as they like until they receive their first endorsement; from then on the values freeze. A later attempt returns an explicit warning directing the user to file an admin adjustment dispute. Server-side, `PATCH /api/players/:id` rejects any write to `PlayerAttribute.selfRating` once an endorsement exists, and `PlayerAttribute.value` is never client-writable — the freeze is enforced in the service, not just hidden in the UI.
 
-> [!WARNING]
-> **SCIC/COURSE-DRIVEN — REVIEW FOR REMOVAL:** Reviewer/demo-account access and SCIC-13-specific auth trace wording below are likely course-deliverable framing rather than core product requirements.
+- **Demo access utility** — one-click "Demo Player," "Demo Manager," and "Demo Admin" buttons that auto-fill seeded credentials, so anyone can evaluate all three role classes in under a minute (seeded/staging environments only).
 
-- **Demo access utility** — one-click "Demo Player," "Demo Manager," and "Demo Admin" buttons that auto-fill seeded credentials, so a reviewer can evaluate all three role classes in under a minute.
-
-- **JWT auth** — registration bcrypt-hashes at cost 12; login issues a 15-minute access token (response body, held in Zustand memory) plus a 7-day refresh token (`httpOnly` cookie, hashed row in `refresh_tokens`). Rotation with reuse detection: replaying a used refresh token revokes the whole family and raises an `AdminAlert`. Full flow in SCIC-13 §4.
+- **JWT auth** — registration bcrypt-hashes at cost 12; login issues a 15-minute access token (response body, held in Zustand memory) plus a 7-day refresh token (`httpOnly` cookie, hashed row in `refresh_tokens`). Rotation with reuse detection: replaying a used refresh token revokes the whole family and raises an `AdminAlert`.
 
 - **Email verification & password reset** — custom, no third-party auth library. Both issue single-use time-boxed tokens (SHA-256 stored, never plaintext) delivered by Resend. Unverified accounts can browse `/explore` but cannot book, host, or apply — enforced by `EmailVerifiedGuard`.
 
@@ -198,6 +190,7 @@ The second half is what separates it from a generic booking app. Anyone can list
 
   | Tier            | Range    |
   | --------------- | -------- |
+  | Superstar       | 96–100   |
   | Legend          | 90–95    |
   | Elite           | 85–89    |
   | Pro             | 80–84    |
@@ -205,33 +198,67 @@ The second half is what separates it from a generic booking app. Anyone can list
   | Home Buddies    | 70–74    |
   | Playing for Fun | below 70 |
 
-- **Contract cooldowns & short-notice penalties.**
-  - Player and Scouter agreeing to a slot enter a locked contract.
-  - Cancelling triggers an immediate **6-hour global application cooldown** on the cancelling account.
-  - _Late pull-out:_ a drop within **2 hours** of kickoff dispatches an automated ticket to the admin alert stream, flagging the user for review. This is what gives the penalty teeth — the cooldown alone is cheap.
+  **Superstar** sits above Legend and is reachable only through endorsements, since self-assigned attributes cap at 95 (Epic 1). It has one rank per point — **Gold** (96), **Gold II** (97), **Titan** (98), **Titan II** (99), **Champion** (100) — shown together with the tier, e.g. "Superstar Gold II".
 
-- **Team / squad formation** — an Organizing player hosts a match and owns a `Team` capped at a format-derived roster size (12 for 6v6 including subs). Players discover open teams through the Difficulty Ladder and send a join request; the captain accepts or declines from the **Offers & Requests Matrix**. Captains can also directly offer a slot to a specific player, bypassing the open queue. Accepted members feed the navbar Match hub roster (§9.2) and the Gameweeks Ledger endorsement flow.
+- **Booking vs. joining — two separate records.** The player who pays for a slot is the **booker**; their `BookingContract` is the purchase, and only one can be active per slot (§6.2). Everyone else joins through the booking's `Team`. A player's commitment to a match is their accepted `TeamMembership` — members pay nothing on the platform, and cost-splitting is out of scope.
+If a booker cancels, the team dissolves and all members are notified.
+If a member withdraws, the captain is notified and the member will be subject to the withdrawal cooldown (§2.3).
+
+- **Team / squad formation** — every confirmed booking creates exactly one `Team`, with the booker as **captain**, capped at a format-derived roster size (12 for 6v6 including subs). A solo booking still gets a team (a roster of one), so the roster, captain, and match log (Epic 9) always exist. The captain switches on **recruiting** to list the team on the Difficulty Ladder; players send a join request, and the captain or a vice-captain accepts or declines from the **Offers & Requests Matrix**. Captains can also directly offer a place to a specific player, bypassing the open queue. Accepted members feed the navbar Match hub roster (§9.2) and the match log.
+
+- **Vice-captains (VC)** — the captain may elect up to **2 VCs** from the team's roster and can change them until kickoff. A VC can:
+  - accept or decline join requests, so the team still fills up when the captain is inactive;
+  - submit or resubmit the match result in place of the captain (Epic 9).
+
+  Sending direct offers, electing VCs, and cancelling the booking stay captain-only.
+
+- **One match per day through requests** — a player may have pending join requests to several teams at once. When one is accepted (or the player accepts a captain's offer), every other pending request and offer of theirs for a match on the **same day** becomes `INVALIDATED` in the same transaction.The `INVALIDATED` requests will be removed automatically. While on a roster for a day, the player cannot send or accept another request or offer for that day. "Day" is the slot's business day in Asia/Dhaka (`slotDate`, Epic 3). Two captains accepting the same player at the same moment is caught by a partial unique index on `team_memberships ("playerId", "matchDate") WHERE role <> 'CAPTAIN'` (§10.1). Invalidated requests are not revived if the player later withdraws. The rule governs joining only; it does not stop a booker from booking more than one slot in a day.
+
+- **Withdrawal cooldowns & short-notice penalties.**
+  - Withdrawing from a team (removing one's `TeamMembership`) triggers an immediate **6-hour global application cooldown** on that account.
+  - _Late pull-out:_ withdrawing within **2 hours** of kickoff dispatches an automated `LATE_PULL_OUT` ticket to the admin alert stream, flagging the user for review. This is what gives the penalty teeth — the cooldown alone is cheap.
+  - The roster freezes at kickoff: nobody can withdraw or be added after that.
+  - The captain cannot withdraw — they cancel the booking instead, which follows the refund rules in §6.4. A cancelled booking dissolves its team and notifies the members; no cooldown applies to them, since the cancellation was not their doing.
 
 ### Epic 3: High-Yield Slot Engine & Booking Workflows `[REQUIRED]`
 
 - **Venue profile creation** — an authenticated Turf Manager creates a field profile: title, short and full descriptions, location, surface type, supported formats, amenities, and Cloudinary image references. This seeds the slot engine. Strict rule: no Lorem Ipsum — real Dhaka addresses, realistic prices, genuine descriptions.
 
-- **Automated serial grid drop** — managers specify opening time, closing time, and slot duration. Confirm computes:
+- **Weekly schedule wizard** — the manager describes the venue's week once and never generates slots by hand. The wizard runs right after venue creation and can be reopened at `/manager/turfs/:id/schedule`:
+  1. **Hours** — slot length (e.g. 60, 90, or 120 minutes) and opening hours for each weekday. A "Same every day" toggle covers the common case. A day can have more than one opening window (e.g. Friday 07:00–12:30 and 14:00–02:00, closed for Jummah), and a closing time earlier than the opening time means the venue closes after midnight.
+  2. **Price bands** — the day starts split into the four standard bands (Morning, Afternoon, Evening, Night, timed as in the classification table below), each with one price. The manager can rename, rewrite time, split, merge, or add bands — e.g. a "Prime time" band from 18:00 to 22:00 at a higher price — and give any band an optional weekend price for Friday and Saturday. Bands cannot overlap and must cover every opening hour; the wizard flags gaps. A slot takes the price of the band its start time falls in, unless a special price applies (below).
+  3. **Preview** — a one-week grid of the slots the schedule produces, each showing its band and price. Clicking a cell switches it off by splitting that day's opening window. Confirming saves the schedule and fills the calendar.
 
-$$\text{Total Slots} = \frac{\text{Closing Time} - \text{Opening Time}}{\text{Slot Duration}}$$
+Each opening window yields:
 
-Generating a month of slots across several venues is thousands of rows and must not block an HTTP request. Phase 1 runs it in a single batched `createMany` transaction with a hard cap; Phase 2 moves it to a BullMQ job with progress reported back over WebSocket.
+$$\text{Slots per window} = \left\lfloor \frac{\text{Closing Time} - \text{Opening Time}}{\text{Slot Duration}} \right\rfloor$$
 
-- **Automated time-type classification** — each generated slot is tagged from its start time:
+When the division is not exact (07:00–23:00 in 90-minute slots is 10.67), the preview shows the whole slots and the leftover — "10 slots · 40 min unused" — instead of rounding silently.
+
+- **Rolling slot calendar** — the manager decides how far ahead the calendar runs, with two settings they can change at any time:
+  - **Days generated** — how many days ahead real, dated `SlotConfiguration` rows exist (default 20). The manager can prepare these days — special prices, blocks — before players see them.
+  - **Days shown** — how many of those days players can see and book (by default all of them; never more than the days generated).
+
+  A daily job tops the calendar up to the generated horizon. A slot belongs to the business day whose opening window produced it, so slots running past midnight stay on that day's grid. After the first fill each run adds about one day per venue — roughly 10–20 rows — so slot creation never blocks a request and no bulk-generation job exists. Raising the horizon fills the new days straight away; lowering it removes the available slots beyond it. Phase 1 runs the job as an `@nestjs/schedule` cron at 00:05 Asia/Dhaka; Phase 2 moves it to a BullMQ repeatable job (`slot-horizon-extend`, Epic 5). A partial unique index on `("fieldId", "startsAt")` makes it idempotent, so running it twice cannot create duplicate slots (§10.1).
+
+- **Schedule edits apply forward only** — saving a changed schedule replaces the future slots in the horizon that are still `AVAILABLE` and were not edited by hand. `HELD`, `BOOKED`, and hand-edited slots are kept, and the generator never creates a new slot that overlaps one it kept. A booked slot's price never changes, because the amount is copied onto the `BookingContract` at claim time (§6.2).
+
+- **Special prices** — in the calendar, the manager selects one or more slots and sets a special price for **one date**, a **date range**, or **always**. The most specific price wins: one date beats a date range, a date range beats always, and always beats the band price; between two rules of the same kind, the newer one wins. Saving or removing a special price reprices the matching future slots that are still available. A promo price is shown on top of whichever price applies.
+
+- **Date closures** — The venue's manager decides when the turf is closed; admins has the ability to close dates as well. "Close dates" closes a single day or a range (Eid, maintenance). Available slots in the range are removed and the job skips those dates; reopening rebuilds them. Held and booked slots are left alone: any booking inside the range is listed for the manager, and each one goes through the refund-gated cancellation in §6.4 — closing a date never silently cancels a paid booking.
+
+- **Off days in red** — closed dates and weekdays with no opening hours show in red (the `--destructive` token) on the manager's calendar and on the players' availability grid.
+
+- **Automated time-type classification** — each slot is tagged from its start time using fixed windows that are the same at every venue. This is what players filter by on `/explore` and the venue page. A manager's price bands set prices only and never change a slot's time type, so "Evening" means the same thing everywhere:
 
   | Type      | Window        |
   | --------- | ------------- |
-  | Morning   | up to 11:59   |
+  | Morning   | 05:00 – 11:59 |
   | Afternoon | 12:00 – 16:59 |
   | Evening   | 17:00 – 19:59 |
-  | Night     | 20:00 onward  |
+  | Night     | 20:00 – 04:59 |
 
-- **Inline editable matrix cells** — generated slots render in inline-editable inputs, restricted to the owning manager and admins, for overriding individual prices or blocking times. Mutations are optimistic through React Query and roll back on server rejection.
+- **Slot calendar** — `/manager/turfs/:id/slots` is a week view (days × times), restricted to the owning manager and admins. Click a cell to block it or give it a special price; drag-select cells to set a special or promo price or block them in bulk; click an empty time to add a one-off slot outside the schedule (e.g. a late tournament slot). Every hand edit sets `isOverridden`, so later schedule edits leave that slot alone. A held or booked slot is locked: the manager cannot change its price, block it, or delete it. Mutations are optimistic through React Query and roll back on server rejection.
 
 - **Promotional strikethrough engine** — when a promo price is set, the UI renders the base price struck through in `text-muted-foreground` alongside the active `text-primary` discount. Token-driven, so it holds in dark mode.
 
@@ -257,7 +284,11 @@ Turfifa already generates work that has no business happening inside a request/r
 | `cooldown-release`    | delayed 6h on cancellation   | Nothing is listening 6 hours later                                                                |
 | `status-auto-idle`    | delayed to window expiry     | Same                                                                                              |
 | `refund-retry`        | on SSLCommerz refund failure | Needs exponential backoff; a dead-letter queue routes exhausted retries to the admin dispute desk |
-| `slot-grid-generate`  | manager confirms grid        | Thousands of rows; would time out the request                                                     |
+| `slot-horizon-extend` | repeating, daily 00:05 Dhaka | Nobody makes a request at midnight, but each venue's rolling calendar still has to advance         |
+| `match-complete`      | delayed to slot end time     | Logs the match and asks for the result even when nobody is online (Epic 9)                        |
+| `match-vote-close`    | delayed 24h / 72h on submit  | Tallies the vote the moment its window closes                                                     |
+| `match-result-expire` | delayed 7 days on window open | Discards the result when nobody with access submitted in time                                    |
+| `rating-recompute`    | daily, and on settings change | Endorsements age out of the 2-year window with nothing to trigger it; a weight change touches every player |
 | `notification-fanout` | domain event                 | Fanning out to a full roster shouldn't slow the captain's response                                |
 | `match-reminder`      | scheduled T-24h and T-2h     | Scheduled work by definition                                                                      |
 | `outbox-relay`        | repeating, every second      | Publishes committed events to Redis Streams                                                       |
@@ -428,6 +459,178 @@ Phase 1 chat requires zero additional paid services. Polling is client-driven; t
 
 ---
 
+### Epic 9: Match Log & Result Verification `[REQUIRED]`
+
+Every booked match leaves a record in each participant's history. The captain reports the result, the other players vote on whether it is true, and only an accepted result moves anyone's stats. It is the same idea as the endorsement gate in Epic 1: a number on a profile has to survive the opinion of the people who were on the pitch.
+
+#### When a match ends
+
+When a confirmed booking's slot end time passes, the `match-complete` job:
+
+1. moves the booking from `CONFIRMED` to `COMPLETED`;
+2. creates a `Match` and one `MatchLogEntry` for every player on the roster (the roster froze at kickoff, Epic 2);
+3. increments each participant's `matchesPlayed`;
+4. notifies the captain and VCs (`MATCH_RESULT_DUE`) that they can submit the result.
+
+Submitting a result is optional. The match is logged either way; without an accepted result it counts under **Played for fun** (below).
+
+#### Who can submit, and until when
+
+The captain and the team's VCs (up to two) can submit, from the match's ledger card or the Match hub (`/match/:teamId`). Each has a personal deadline, and access ends at whichever comes first:
+
+- **7 days** after the submission window opened, or
+- the **kickoff of that person's next match** — any later match they are still on the roster for when it kicks off.
+
+> Sadik captains Thursday's match, with Shakkhor and Srishty as VCs. Sadik stays on the roster for Friday's match and plays it, so Sadik's access to Thursday's result ends at Friday's kickoff. Shakkhor and Srishty have not played since Thursday, so each can still submit until their own next kickoff or day 7, whichever comes first.
+
+Access is checked at the moment someone submits, so nothing needs to fire when a person's next match kicks off. The window closes early once nobody with access is left.
+
+#### Verification flow
+
+| Step | Window | Who acts | Outcome |
+| --- | --- | --- | --- |
+| Submission | 7 days or next kickoff, per person | Captain or a VC | Scoreline, plus each participant's goals, assists, and star-player pick. Participants are emailed and asked to vote. |
+| Vote | 24 hours from submission | Every participant except the submitter | **Accepted** if nobody votes, or if upvotes are at least 60% of the votes cast. Otherwise **disputed**. |
+| Resubmission | 7 days or next kickoff, per person, counted from the dispute notice | Captain or a VC | One resubmission only. Votes reset, and participants are emailed again. |
+| Re-vote | 72 hours from resubmission | Every participant except the resubmitter | **Accepted** on the same rule. Otherwise **discarded**. |
+
+```text
+  match ends ─► AWAITING_RESULT ───── nobody submits in time ──────────► DISCARDED
+                      │ submit
+                      ▼
+                VOTING (24h) ──────── ≥ 60% up, or no votes ───────────► ACCEPTED
+                      │ < 60% up
+                      ▼
+           AWAITING_RESUBMISSION ──── nobody resubmits in time ────────► DISCARDED
+                      │ resubmit
+                      ▼
+               REVOTING (72h) ─────── ≥ 60% up, or no votes ───────────► ACCEPTED
+                      │ < 60% up
+                      └────────────────────────────────────────────────► DISCARDED
+```
+
+The longest path from the end of a match to a final verdict is 7 + 1 + 7 + 3 = **18 days**.
+
+- **Votes** — one per participant per submission, changeable until the window closes. The 60% counts votes cast, not the roster: 3 up and 2 down is accepted; a single down vote and nothing else is disputed.
+- **Disputed** — the captain and VCs are told: _"Looks like your update for this match wasn't agreeable to some of your fellas. Please resubmit the result and ask your mates to vote again."_
+- **Discarded** — the captain and VCs get an apology notification saying the result will not count. The submitted result is hard-deleted; the match stays in every participant's history under Played for fun.
+- **Accepted** — final and no longer editable. In the same transaction, each participant's `verifiedMatches`, `goals`, `assists`, and `accumulatedStars` are incremented from the accepted result, and only the accepted submission is kept.
+- **Endorsements** open only after a result is accepted: every participant may then endorse any other participant of that match (Epic 10).
+
+Every step also creates an in-app `Notification`. The vote-request emails are a deliberate exception to the in-app-only rule in §5.9; they go through Resend, which Epic 1 already uses for verification and password-reset mail.
+
+#### The match log
+
+Each player's history — the **Gameweeks Ledger** at `/dashboard/ledger`, also shown on the profile — has one card per match:
+
+```text
++---------------------------------------------------------------+
+| <Date> · <Turf name>                                     [C]  |
+| <Team name, if any> · 6vs6 · <Difficulty tier>                |
+| Captain: <Captain name>          Result: <Scoreline, if any>  |
++---------------------------------------------------------------+
+```
+
+- **Difficulty tier** — the Difficulty Sorting Ladder tier (Epic 2) of the team's average overall rating when the match was logged.
+- **"C" label** — on the card of the player who captained that match.
+- **Two groups** — matches with an accepted result, and **Played for fun** for everything else. A match still waiting for a result or votes sits in Played for fun with a "Result pending" badge until it is accepted.
+- **Played for fun count** — the profile shows `matchesPlayed − verifiedMatches`. A match without an accepted result adds +1 there and changes no stats or ratings.
+- **Snapshots** — date, turf name, team name, captain name, format, and average rating are copied onto the `Match` when it is logged, so a card reads the same after a venue is renamed or deleted.
+- **Rate the turf** — while a match at a venue is in the player's history, its card (and the venue page) shows a **Rate the turf** button. One review per player per venue, editable. Once the last match there is pruned, the button goes and the review stays, read-only until they play there again.
+- **Endorse** — once the result is accepted, the card shows an **Endorse** button for each teammate the player has not yet endorsed for that match (Epic 10).
+
+#### History limit and pinning
+
+- A player's history keeps their **20 most recent** matches.
+- A player can **pin up to 5** matches. Pinned matches do not count toward the 20 and keep all their data until unpinned.
+- An unpinned match rejoins the most-recent list and is pruned if it falls outside the 20.
+- Pruning runs when a new match is logged for the player and when they unpin. A match whose result is still in progress is never pruned.
+- Pruning removes only that player's `MatchLogEntry`. Career totals on `PlayerProfile` are stored counters, so pruning old history never lowers them. When a match has no entries left, it is hard-deleted along with its result rows.
+
+#### VS matches `[EXTENSION]`
+
+Planned for Phase 2. A **home** team (the team of the booking) plays an **away** team (a team that found the match and came to play it). Each card shows **H** or **A** in its right corner for the player's side, and each side's captain gets **C**. Phase 1 already stores `Match.homeTeamId` with a nullable `awayTeamId` and links every log entry to its team, so Phase 2 adds data rather than reshaping tables. The one schema change it needs is making `Team.bookingContractId` optional, because an away team has no booking.
+
+#### Free Tier Note
+
+Phase 1 needs no new infrastructure. A single `@nestjs/schedule` sweep every 5 minutes completes finished bookings, closes vote windows, and closes expired submission windows; Phase 2 replaces it with delayed BullMQ jobs (Epic 5). Votes are Postgres rows, and the emails use the Resend account Epic 1 already needs.
+
+---
+
+### Epic 10: Endorsements & Player Ratings `[REQUIRED]`
+
+A player's rating starts as their own claim (Epic 1) and moves only when teammates who shared a pitch with them say otherwise. Endorsing is optional.
+
+#### Who can endorse, and when
+
+Once a match result is accepted (Epic 9), every participant may endorse any other participant of that match — once per teammate per match, with no captain nomination. Participants get an `ENDORSEMENT_REQUEST` notification, and the **Endorse** button stays on the match's ledger card for as long as the match is in the endorser's history.
+
+#### The endorsement form
+
+1. **Overall rating** — a slider linked to a number box: moving one updates the other. Whole numbers from 40 to 100; anything outside snaps to 40 or 100.
+2. **Six attributes** — Attack, Passing, Stamina, Speed, Technique, Defense, each a slider linked to a number box with the same range. Setting the overall fills all six with that number. The endorser then adjusts them, and the overall is recalculated from the six with the weights of the player's displayed position, rounded to the nearest whole number.
+3. **Strengths and weaknesses** — checkboxes from the trait list; each ticked trait is marked as a strength or a weakness.
+4. **Comment** — optional. Visible to the player and the public only after an admin approves it.
+5. **Anonymous or public** — anonymous hides the endorser's name from the player and the public; admins can always see it.
+
+The numbers count as soon as the endorsement is submitted; only the comment waits for moderation.
+
+Worked example — a striker endorsed with Attack 97, Passing 92, Stamina 90, Speed 82, Technique 100, Defense 60:
+
+$$97 \times .45 + 92 \times .05 + 90 \times .12 + 82 \times .16 + 100 \times .20 + 60 \times .02 = 93.37 \rightarrow 93$$
+
+#### How a player's rating is calculated
+
+- **Each attribute** on the profile is the average of the counted endorsements of that attribute from the last **2 years**, with the player's self-rating counted as their first endorsement (it comes from the player, not a teammate, and freezes when the first real endorsement arrives — Epic 1). Adding a new endorsement value _E_ to an average _Aₚ_ of _Nₚ_ endorsements gives:
+
+$$\text{New rating} = \frac{A_p \times N_p + E}{N_p + 1}$$
+
+  "Counted" means it comes from an accepted match and has not been removed by an admin. Endorsements older than 2 years drop out of the average, and so does the self-rating once it is 2 years old — unless nothing newer exists, in which case the self-rating stands.
+- **Above 95** — an attribute can rise above 95 only when at least **10 different players** have rated it above 95 within the window; until then it is capped at 95. This is the way into the Superstar tier (Epic 2).
+- **Position ratings** — the player's attributes weighted per position (table below), rounded to the nearest whole number. The profile lists the player's positions by rating, best first. The player can **lock** one position as their preferred one; it then stays first whatever the numbers say.
+- **Overall rating** — the rating at the position shown first. Tiers, the Difficulty Ladder, club averages, and match-log difficulty all use this number.
+- **Strengths and weaknesses** — a trait appears on the profile as a strength once **5** counted endorsements tick it as one, and likewise for weaknesses. If both reach 5, the larger count shows.
+- **When it recalculates** — on every new or removed endorsement, when an admin changes a setting or weight, and in a daily sweep that drops endorsements past the 2-year mark.
+
+#### Position weights (defaults)
+
+| Position | ATT | PAS | STA | SPE | TEC | DEF | Sum |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| ST | .45 | .05 | .12 | .16 | .20 | .02 | 1.00 |
+| CF | .35 | .10 | .10 | .16 | .25 | .04 | 1.00 |
+| LW / RW | .25 | .10 | .10 | .30 | .30 | .05 | **1.10 ⚠** |
+| LM / RM | .20 | .30 | .10 | .15 | .20 | .05 |
+| CAM | .25 | .35 | .07 | .05 | .25 | .03 | 1.00 |
+| CM | .12 | .35 | .15 | .05 | .15 | .08 | **0.90 ⚠** |
+| CDM | .05 | .25 | .25 | .05 | .10 | .30 | 1.00 |
+| CB | .02 | .15 | .25 | .02 | .01 | .55 | 1.00 |
+| LB / RB | .05 | .20 | .15 | .20 | .05 | .35 | 1.00 |
+| GK | — | — | — | — | — | — | pending |
+
+Every row must sum to 1.00; otherwise filling all six attributes from the overall would not give the same overall back. **LW/RW and CM must be corrected before launch, and LM/RM need weights.** The GK formula is still open — it will be based on goalkeeping-specific parameters.
+
+#### Traits
+
+The list is seeded with: Finishing, Passing, Playmaking, Long balls, Long shots, Physique, Technique, Speed, High Pressing, Press Resistance, Interception, Ground duel, Aerial duels, Free Kick, Throw-ins, Penalty, One-on-One (GK), Long Shot Saving, Run outs (GK – Sweeper Keeping), Throwing. New traits are added by an admin; a retired trait leaves the form but keeps its history.
+
+#### Admin rating settings
+
+From the admin dashboard, an admin can change:
+- the position weights (each position must sum to 1.00);
+- the minimum and maximum for each attribute and for the overall (default 40–100);
+- the self-rating cap (95) and the number of players needed to rate above it (10);
+- the number of endorsements that makes a trait show (5);
+- the averaging window (2 years);
+- the trait list.
+
+Changes apply from the next calculation, and every affected player is recalculated.
+
+#### Free Tier Note
+
+Nothing new to run: endorsements are Postgres rows, a new endorsement recalculates its player in the same request, and the daily 2-year sweep runs on `@nestjs/schedule` in Phase 1 (`rating-recompute`, Epic 5, in Phase 2).
+
+---
+
 ## 5. Route-by-Route Blueprint & Dashboards
 
 ### 5.1 Route Map
@@ -436,16 +639,13 @@ Phase 1 chat requires zero additional paid services. Polling is client-driven; t
 
 **Player (logged in)** — `/dashboard` · `/dashboard/bookings` · `/dashboard/matrix` · `/dashboard/ledger` · `/profile` · `/match/:teamId` · `/clubs/create` · `/clubs/:id/manage`
 
-**Turf Manager** — `/manager` · `/manager/turfs/add` · `/manager/turfs/manage` · `/manager/turfs/:id/slots` · `/manager/bookings` · `/manager/webhooks` `[EXTENSION]`
+**Turf Manager** — `/manager` · `/manager/turfs/add` · `/manager/turfs/manage` · `/manager/turfs/:id/schedule` · `/manager/turfs/:id/slots` · `/manager/bookings` · `/manager/webhooks` `[EXTENSION]`
 
 **Admin** — `/admin` · `/admin/users` · `/admin/alerts` · `/admin/venues` · `/admin/queues` `[EXTENSION]` · `/admin/webhooks` `[EXTENSION]`
 
 **Chat drawer** — not a route; a persistent `<Sheet side="right">` overlay accessible from any page via the navbar chat icon. Contains global, club, and DM tabs (§8.5).
 
-> [!WARNING]
-> **SCIC/COURSE-DRIVEN — REVIEW FOR REMOVAL:** The explicit route-count/layout compliance targets and mandatory-section/minimum-field counts in this block are framed as assignment constraints.
-
-Navbar shows a minimum of 3 routes logged out and 5+ logged in, satisfying the layout requirement.
+Navbar shows a minimum of 3 routes logged out and 5+ logged in.
 
 ### 5.2 Public Layer
 
@@ -462,8 +662,8 @@ Navbar shows a minimum of 3 routes logged out and 5+ logged in, satisfying the l
   - _Media reel_ — Cloudinary-hosted carousel.
   - _Overview_ — long-form description, venue rules, amenities, location.
   - _Key specifications_ — dimensions, optimal player count, lighting quality, pricing structure.
-  - _Availability grid_ — slots by day and time type, live-updating in Phase 3.
-  - _Review aggregator_ — Recharts rating distribution alongside individual reviews.
+  - _Availability grid_ — slots by day and time type for the days the manager shows, with off days in red (Epic 3), live-updating in Phase 3.
+  - _Review aggregator_ — Recharts rating distribution alongside individual reviews. Only players who have played there can review — the **Rate the turf** button (Epic 9).
 
 ### 5.3 The 7 Mandatory Landing Sections `[REQUIRED]`
 
@@ -490,9 +690,9 @@ Present on every route, with **zero `#` placeholder links**: site map (Home, Exp
 
 1. **My Bookings** — timeline of the latest 20 confirmed reservations with payment status and cancellation windows.
 2. **Offers & Requests Matrix**
-   - _Join filter:_ requests sent to Scouters (_Requested_) and invites received (_Offer_).
-   - _Scout filter:_ offers extended to target players (_Offered_) and the applicant queue for hosted matches (_Interested_).
-3. **Gameweeks Ledger** — up to 10 historical match logs in muted low-opacity styling. Captains edit results (scorelines, goals, assists, star players) and nominate squad members to endorse performance metrics, feeding the attribute endorsement system.
+   - _Join filter:_ requests sent to Scouters (_Requested_) and invites received (_Offer_). Requests invalidated because the player joined another match that day stay visible, greyed out, with that reason.
+   - _Scout filter:_ offers extended to target players (_Offered_) and the applicant queue for hosted matches (_Interested_). VCs see the applicant queue for every team they are VC of.
+3. **Gameweeks Ledger** — the player's match log (Epic 9): up to 20 recent matches plus up to 5 pinned, split into accepted results and **Played for fun**, in muted low-opacity styling. Captains and VCs submit results here, participants vote here, and once a result is accepted participants endorse each other (Epic 10) and rate the turf.
 4. **Spend analytics** — monthly expenditure area chart.
 5. **My Club** — a dashboard card showing the player's current club (name, tag, member count, role badge). Links to the club profile and, for Owner/Club Admin, the club management panel. If the player has no club, the card shows an empty state: "You're not in a club yet" with a CTA to browse `/clubs` or create one.
 
@@ -501,7 +701,8 @@ Present on every route, with **zero `#` placeholder links**: site map (Home, Exp
 - **Business analytics grid** — a rolling 12-month high-low line/area chart plotting peak revenue potential against off-peak promotional floors.
 - **Incoming requests queue** — sortable, with modals summarising player details, comments, and payment status.
 - **Confirmed bookings table** — live operational view allowing modification or cancellation up to 1 hour before kickoff. **Cancellation is refund-gated:** a paid booking cannot be cancelled until an SSLCommerz refund clears (§6.4). Until then the slot stays locked and cannot be resold.
-- **Slot grid manager** — inline-editable matrix with bulk generation.
+- **Slot calendar** — week view with inline edits, bulk price/promo/block, one-off slots, and date closures, built from the weekly schedule (Epic 3).
+- **Booking export** — download booking history for a date range as CSV (date, slot, booker, amount, gateway, payment and refund status) for offline accounting.
 - **Webhook settings** `[EXTENSION]` — endpoint registration, event subscriptions, delivery log, and a test-fire button.
 
 ### 5.8 Admin Dashboard
@@ -509,14 +710,13 @@ Present on every route, with **zero `#` placeholder links**: site map (Home, Exp
 - **Global auditing feed** — freeze, limit, or remove abusive users and fraudulent venues. Because auth is stateless JWT rather than server-side sessions, revocation works through a per-request check: `JwtAuthGuard` verifies the token **and** loads the user's current `accountStatus` from Postgres on every protected call, rejecting `403` immediately. Moderation takes effect on the offender's very next request. `POST /api/auth/refresh` performs the same check, so a frozen user cannot mint new access tokens at all.
 - **Dispute center** — short-notice cancellation alerts, attribute adjustment requests, failed refunds, and refresh-token reuse detections, all reading from `AdminAlert`.
 - **Platform metrics** — GMV, booking volume, active users, cancellation rate.
+- **Rating settings** — position weights, attribute and overall ranges, thresholds, the averaging window, and the trait list (Epic 10).
+- **Comment moderation** — endorsement comments waiting for approval; approve or reject them, or remove an abusive endorsement entirely, which drops it from every rating.
 - **Queue dashboard** `[EXTENSION]` — Bull Board at `/admin/queues`.
 
 ### 5.9 Notifications
 
-> [!WARNING]
-> **SCIC/COURSE-DRIVEN — REVIEW FOR REMOVAL:** The "required by the brief" scope limitation below is a course/brief framing constraint.
-
-In-app only for MVP — the `[Match 🔔]` navbar badge and dashboard toasts. No email or push notifications are required by the brief. `Notification` rows are created server-side whenever a contract is confirmed, cancelled, or refunded, or an endorsement is requested. Phase 1 fetches them via React Query with a polling interval; Phase 3 replaces polling with a server push over WebSocket.
+In-app only for MVP — the `[Match 🔔]` navbar badge and dashboard toasts. Email and push notifications are out of scope for the MVP, with one exception: match-result vote requests are also emailed to participants (Epic 9), through the Resend integration auth email already uses. `Notification` rows are created server-side whenever a booking is confirmed, cancelled, or refunded; a join request, offer, club invite, or direct message arrives; a match result is due, needs votes, or reaches a verdict; or an endorsement is requested. Phase 1 fetches them via React Query with a polling interval; Phase 3 replaces polling with a server push over WebSocket.
 
 ---
 
@@ -534,8 +734,8 @@ This section is the engineering core of the project. It is worth reading closely
 
 A slot must never sell twice. Three independent layers, each catching what the previous one misses:
 
-- **Atomic claim.** Booking creation runs in a Prisma `$transaction` that conditionally updates `SlotConfiguration.lifecycle` from `AVAILABLE` to `HELD` with the expected state in the `WHERE` clause, and creates the `BookingContract` only if that update affected exactly one row. The loser of a race sees `count === 0` and is rejected with `409`. There is no read-then-write gap for two requests to slip through.
-- **Database guarantee.** A partial unique index on `booking_contracts (slot_id) WHERE status IN ('HELD','CONFIRMED')` makes a second active booking on one slot impossible even under an application-logic bug. Declared via a raw SQL migration, since Prisma's DSL cannot express partial indexes. This layer exists precisely because the first layer is code, and code has bugs.
+- **Atomic claim.** Booking creation runs in a Prisma `$transaction` that conditionally updates `SlotConfiguration.lifecycle` from `AVAILABLE` to `HELD` with the expected state — and `startsAt > now()` — in the `WHERE` clause, and creates the `BookingContract` only if that update affected exactly one row. The contract copies the slot's current price and start time at this point, so later price edits never change a held or booked contract. The loser of a race sees `count === 0` and is rejected with `409`. There is no read-then-write gap for two requests to slip through.
+- **Database guarantee.** A partial unique index on `booking_contracts ("slotId") WHERE status IN ('HELD','CONFIRMED')` makes a second active booking on one slot impossible even under an application-logic bug. Declared via a raw SQL migration, since Prisma's DSL cannot express partial indexes. This layer exists precisely because the first layer is code, and code has bugs.
 - **Hold window.** On checkout the slot enters `HELD` for 10 minutes, tied to the pending transaction. If IPN validation never arrives, the hold expires and the slot returns to `AVAILABLE` — preventing both double-sell and inventory stranded by abandoned checkouts.
 
 ### 6.3 Idempotency & The Transactional Outbox `[EXTENSION]`
@@ -570,10 +770,12 @@ Refund rules mirror the 2-hour late-pull-out threshold, so cancellation semantic
 
 | Scenario                           | Outcome                                                            |
 | ---------------------------------- | ------------------------------------------------------------------ |
-| Player cancels ≥ 2h before kickoff | Full refund minus the non-refundable gateway processing fee        |
-| Player cancels < 2h before kickoff | No refund, plus a 6-hour cooldown and an admin alert               |
+| Booker cancels ≥ 6h before kickoff | Full refund minus the non-refundable gateway processing fee        |
+| Booker cancels < 6h before kickoff | No refund, plus a 6-hour cooldown and an admin alert               |
 | Turf Manager cancels (any time)    | Always a full refund — the manager is at fault                     |
 | Platform / venue fault             | Full refund including the processing fee, absorbed by the platform |
+
+A team member withdrawing is not a refund event — members pay nothing (Epic 2). Any cancellation of the booking dissolves its team and notifies the members.
 
 **A manager cannot free or resell a paid slot until the player is made whole.** The state machine:
 
@@ -704,7 +906,7 @@ The palette is OKLCH and theme-aware (light + dark). The primary hue sits in the
   --chart-3: oklch(0.648 0.2 131.684);
   --chart-4: oklch(0.532 0.157 131.589);
   --chart-5: oklch(0.453 0.124 130.933);
-  --radius: 0.625rem;
+  --radius: 0.45rem;
   --sidebar: oklch(0.987 0.002 197.1);
   --sidebar-foreground: oklch(0.148 0.004 228.8);
   --sidebar-primary: oklch(0.648 0.2 131.684);
@@ -761,7 +963,7 @@ The palette is OKLCH and theme-aware (light + dark). The primary hue sits in the
 
 ### Layout Uniformity
 
-- **Card Constraints:** Absolute size consistency across all explore cards; corner radius driven by the token `--radius` — set to `0.45rem` by the `radix-nova` preset actually installed (supersedes earlier drafts' `0.625rem`/8px notes). The preset also derives `--radius-sm` through `--radius-4xl` as multiples of `--radius` for consistent scaling across component sizes. Smooth hover transformations.
+- **Card Constraints:** Absolute size consistency across all explore cards; corner radius driven by the token `--radius` — `0.45rem`, as set by the installed `radix-nova` preset. The preset also derives `--radius-sm` through `--radius-4xl` as multiples of `--radius` for consistent scaling across component sizes. Smooth hover transformations.
 - **Grid Framework:** Standard 4-column layout on wide screens (`lg:grid-cols-4`), adapting to 2 columns on tablets and 1 column on mobile.
 - **Zero Placeholders:** Strict rule prohibiting `Lorem Ipsum` filler text. All entities must use realistic addresses, prices, descriptions, and structural summaries.
 
@@ -801,9 +1003,11 @@ Aggregates are computed server-side in dedicated analytics endpoints (`GET /api/
 +-------------------------------------------------------------------------+
 ```
 
+Positions are listed by rating, best first; a position the player has locked stays first and shows a lock icon (Epic 10). Strengths and weaknesses that have reached the threshold show as chips under the radar, and approved endorsement comments are listed below the header — anonymous ones without the endorser's name. A Played for fun count sits beside Matches Played (Epic 9).
+
 ### 9.2 Global Match Button Utility
 
-When a contract updates successfully, a `[Match 🔔]` badge renders in the global navbar. It routes to a dedicated hub tracking venue address, slot timing, the confirmed teammate list (with the user's own name highlighted in the primary token colour), and an animated countdown to kickoff.
+When a player's booking is confirmed or they join a team, a `[Match 🔔]` badge renders in the global navbar. It routes to a dedicated hub tracking venue address, slot timing, the confirmed teammate list (with the user's own name highlighted in the primary token colour), and an animated countdown to kickoff.
 
 Phase 1 drives this with a React Query polling interval. Phase 3 replaces polling with a WebSocket subscription `[EXTENSION]` — the countdown becomes genuinely live, and a teammate accepting appears instantly rather than up to a poll-interval late.
 
@@ -829,15 +1033,9 @@ The venue availability grid, subscribed to that venue's realtime room. On a push
 
 Lives in `packages/db/prisma/schema.prisma` — owned by the shared package, not by `apps/api`, so the worker and any future service consume the same generated client rather than each defining their own.
 
-Fully normalised: real foreign keys, explicit join tables, and native Postgres enums. Soft delete (`isDeleted` + `deletedAt`) and `createdAt`/`updatedAt` on every primary entity. Pure join and audit rows — memberships, endorsements, tokens, outbox, deliveries — are hard-deleted by design, because they carry no independent meaning; soft-deleting the parent is what matters, and blanket soft delete on join tables quietly breaks uniqueness constraints.
+Fully normalised: real foreign keys, explicit join tables, and native Postgres enums. Soft delete (`isDeleted` + `deletedAt`) and `createdAt`/`updatedAt` on every primary entity. Pure join and audit rows — memberships, endorsements, tokens, outbox, deliveries, schedule rows — are hard-deleted by design, because they carry no independent meaning; soft-deleting the parent is what matters, and blanket soft delete on join tables quietly breaks uniqueness constraints. Match-log records are hard-deleted too, by the history limit in Epic 9.
 
-> [!WARNING]
-> **SCIC/COURSE-DRIVEN — REVIEW FOR REMOVAL:** The explicit compliance minimum counts below (modules/enums) are rubric-driven targets.
-
-**Compliance:** 10 domain modules (minimum 4), 22 enums (minimum 2), full relational modelling, soft delete, timestamps, and `@@map()` throughout.
-
-> [!WARNING]
-> **SCIC/COURSE-DRIVEN — REVIEW FOR REMOVAL:** The embedded schema comments below include explicit SCIC-13 traceability notes retained for course mapping.
+**Scope:** 10 domain modules, 34 enums (30 core, 4 extension), full relational modelling, soft delete, timestamps, and `@@map()` throughout.
 
 ```prisma
 // packages/db/prisma/schema.prisma
@@ -905,6 +1103,7 @@ enum SlotLifecycle {
   AVAILABLE
   HELD
   BOOKED
+  BLOCKED // closed by the manager; never claimable
 }
 
 enum BookingStatus {
@@ -930,13 +1129,25 @@ enum RefundStatus {
   FAILED
 }
 
-enum ReviewTargetType {
-  VENUE
-  PLAYER
+enum Position {
+  ST
+  CF
+  LW
+  RW
+  LM
+  RM
+  CAM
+  CM
+  CDM
+  CB
+  LB
+  RB
+  GK
 }
 
 enum TeamMemberRole {
   CAPTAIN
+  VICE_CAPTAIN // up to 2 per team (Epic 2)
   MEMBER
 }
 
@@ -949,6 +1160,7 @@ enum RequestStatus {
   PENDING
   ACCEPTED
   DECLINED
+  INVALIDATED // the player joined another match that day (Epic 2)
 }
 
 enum AdminAlertType {
@@ -956,6 +1168,7 @@ enum AdminAlertType {
   ATTRIBUTE_DISPUTE
   USER_REPORT
   REFUND_FAILURE
+  REFRESH_TOKEN_REUSE // a rotated refresh token was replayed (Epic 1)
 }
 
 enum AdminAlertStatus {
@@ -972,6 +1185,12 @@ enum NotificationType {
   ENDORSEMENT_REQUEST
   CLUB_INVITE          // invite or join-request received (Epic 7)
   DIRECT_MESSAGE       // new DM received (Epic 8)
+  TEAM_JOIN_REQUEST    // join request received — captain and VCs (Epic 2)
+  MATCH_RESULT_DUE     // match ended; captain and VCs may submit (Epic 9)
+  MATCH_RESULT_VOTE    // result submitted; participants asked to vote (Epic 9)
+  MATCH_RESULT_DISPUTED  // vote fell short; captain and VCs asked to resubmit (Epic 9)
+  MATCH_RESULT_ACCEPTED  // result accepted; stats applied (Epic 9)
+  MATCH_RESULT_DISCARDED // result will not count (Epic 9)
 }
 
 enum PaymentGateway {
@@ -1014,6 +1233,37 @@ enum ChatSenderPermission {
   READONLY // can read only (Turf Manager in GLOBAL room)
 }
 
+enum MatchResultStatus {
+  AWAITING_RESULT
+  VOTING                // 24h
+  AWAITING_RESUBMISSION
+  REVOTING              // 72h
+  ACCEPTED
+  DISCARDED
+}
+
+enum VoteValue {
+  UP
+  DOWN
+}
+
+enum TraitKind {
+  STRENGTH
+  WEAKNESS
+}
+
+enum ModerationStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+enum PriceRuleScope {
+  DATE       // one date — beats the two below
+  DATE_RANGE // beats ALWAYS
+  ALWAYS     // beats the band price
+}
+
 // ── Core identity ───────────────────────────────────────────────────────
 
 model User {
@@ -1038,11 +1288,10 @@ model User {
   hostedTeams            Team[]                  @relation("TeamCaptain")
   teamMemberships        TeamMembership[]
   teamJoinRequests        TeamJoinRequest[]
-  scoutedContracts        BookingContract[]       @relation("ContractScouter")
-  playedContracts         BookingContract[]       @relation("ContractPlayer")
-  attributeEndorsements   AttributeEndorsement[]
+  bookings                BookingContract[]
+  endorsementsGiven       Endorsement[]           @relation("EndorsementAuthor")
+  endorsementsReceived    Endorsement[]           @relation("EndorsementSubject")
   authoredReviews          Review[]                @relation("ReviewAuthor")
-  targetedReviews         Review[]                @relation("ReviewTargetPlayer")
   notifications            Notification[]
   adminAlertsRaised       AdminAlert[]            @relation("AlertSubject")
   adminAlertsResolved     AdminAlert[]            @relation("AlertResolver")
@@ -1057,6 +1306,10 @@ model User {
   receivedClubInvites      ClubInvite[]            @relation("ClubInviteRecipient")
   chatRoomMemberships      ChatRoomMember[]
   sentChatMessages         ChatMessage[]           @relation("ChatMessageSender")
+  matchLogEntries          MatchLogEntry[]
+  matchResultSubmissions   MatchResultSubmission[]
+  matchResultPlayerStats   MatchResultPlayerStat[]
+  matchResultVotes         MatchResultVote[]
 
   @@index([role])
   @@map("users")
@@ -1066,11 +1319,18 @@ model PlayerProfile {
   id                     String            @id @default(uuid())
   userId                 String            @unique
   user                   User              @relation(fields: [userId], references: [id])
-  positions              String[]          // 1–3 values, e.g. ["ST", "CAM"]
+  positions              Position[]        // 1–3, chosen at registration
+  lockedPosition         Position?         // player-locked preferred position, always shown first (Epic 10)
   currentStatus          MatchStatusState  @default(IDLE)
   cooldownExpiryTimestamp DateTime?
-  accumulatedStars        Int               @default(0)
-  overallRating           Int               @default(0) // derived, recalculated on attribute change
+  accumulatedStars        Int               @default(0) // star-player picks from accepted results (Epic 9)
+  matchesPlayed           Int               @default(0) // every logged match
+  verifiedMatches         Int               @default(0) // accepted results; Played for fun = matchesPlayed - verifiedMatches
+  goals                   Int               @default(0) // accepted results only
+  assists                 Int               @default(0) // accepted results only
+  heightCm                Int?
+  weightKg                Int?
+  overallRating           Int               @default(0) // rating at the position shown first (Epic 10); stored for tier and Ladder queries
   isDeleted               Boolean           @default(false)
   deletedAt                DateTime?
   createdAt                DateTime          @default(now())
@@ -1086,26 +1346,102 @@ model PlayerAttribute {
   playerProfileId String
   playerProfile   PlayerProfile @relation(fields: [playerProfileId], references: [id])
   code            AttributeCode
-  value           Int           // 40–95 baseline; scales to 100 once endorsement count >= 10
+  selfRating      Int           // 40–95; editable until the first endorsement arrives, then frozen (Epic 1)
+  value           Int           // current rating: 2-year average of counted endorsements, self-rating included (Epic 10)
   createdAt       DateTime      @default(now())
   updatedAt       DateTime      @updatedAt
-
-  endorsements AttributeEndorsement[]
 
   @@unique([playerProfileId, code])
   @@map("player_attributes")
 }
 
-model AttributeEndorsement {
-  id                String          @id @default(uuid())
-  playerAttributeId String
-  playerAttribute   PlayerAttribute @relation(fields: [playerAttributeId], references: [id])
-  endorserId        String
-  endorser          User            @relation(fields: [endorserId], references: [id])
-  createdAt         DateTime        @default(now())
+// ── Endorsements & rating settings (Epic 10) ───────────────────────────
 
-  @@unique([playerAttributeId, endorserId]) // one endorsement per verifier per attribute
-  @@map("attribute_endorsements")
+model Endorsement {
+  id            String            @id @default(uuid())
+  subjectId     String            // the player being endorsed
+  subject       User              @relation("EndorsementSubject", fields: [subjectId], references: [id])
+  endorserId    String
+  endorser      User              @relation("EndorsementAuthor", fields: [endorserId], references: [id])
+  matchId       String?           // required at creation: an accepted match both were on; nulled if pruned
+  match         Match?            @relation(fields: [matchId], references: [id], onDelete: SetNull)
+  position      Position          // the subject's displayed position when written; picks the weights
+  overall       Int               // weighted from the scores, rounded to nearest
+  comment       String?
+  commentStatus ModerationStatus? // null when there is no comment; public only once APPROVED
+  isAnonymous   Boolean           @default(false) // hides the endorser from the player and the public, never from admins
+  isDeleted     Boolean           @default(false) // removed by an admin; no longer counted
+  deletedAt     DateTime?
+  createdAt     DateTime          @default(now())
+
+  scores EndorsementScore[]
+  traits EndorsementTrait[]
+
+  @@unique([matchId, endorserId, subjectId]) // once per teammate per match
+  @@index([subjectId, createdAt])            // the 2-year rating window
+  @@index([commentStatus])                   // moderation queue
+  @@map("endorsements")
+}
+
+model EndorsementScore {
+  id            String        @id @default(uuid())
+  endorsementId String
+  endorsement   Endorsement   @relation(fields: [endorsementId], references: [id], onDelete: Cascade)
+  code          AttributeCode
+  value         Int           // within the admin's attribute range (default 40–100)
+
+  @@unique([endorsementId, code])
+  @@map("endorsement_scores")
+}
+
+model Trait {
+  id        String   @id @default(uuid())
+  name      String   @unique // e.g. Finishing, Press Resistance, One-on-One (GK)
+  isActive  Boolean  @default(true) // a retired trait leaves the form but keeps its history
+  createdAt DateTime @default(now())
+
+  endorsements EndorsementTrait[]
+
+  @@map("traits")
+}
+
+model EndorsementTrait {
+  id            String      @id @default(uuid())
+  endorsementId String
+  endorsement   Endorsement @relation(fields: [endorsementId], references: [id], onDelete: Cascade)
+  traitId       String
+  trait         Trait       @relation(fields: [traitId], references: [id])
+  kind          TraitKind
+
+  @@unique([endorsementId, traitId]) // a trait is a strength or a weakness, not both
+  @@map("endorsement_traits")
+}
+
+model PositionWeight {
+  id        String        @id @default(uuid())
+  position  Position
+  code      AttributeCode
+  percent   Int           // .45 is stored as 45; a position's six rows must sum to 100
+  updatedAt DateTime      @updatedAt
+
+  @@unique([position, code])
+  @@map("position_weights")
+}
+
+model RatingSettings {
+  id                       Int      @id @default(1) // a single row, edited by admins
+  attributeMin             Int      @default(40)
+  attributeMax             Int      @default(100)
+  overallMin               Int      @default(40)
+  overallMax               Int      @default(100)
+  selfRatingMax            Int      @default(95)
+  aboveSelfMaxEndorsers    Int      @default(10) // different players needed to rate above selfRatingMax
+  traitThreshold           Int      @default(5)  // endorsements before a strength/weakness shows
+  windowMonths             Int      @default(24)
+  updatedById              String?
+  updatedAt                DateTime @updatedAt
+
+  @@map("rating_settings")
 }
 
 // ── Venues & slots ──────────────────────────────────────────────────────
@@ -1123,9 +1459,9 @@ model FieldVenue {
   amenities           String[]      @default([])
   imageUrls           String[]      @default([])
   rating               Float         @default(0)
-  openingTime          String        // "HH:MM"
-  closingTime          String        // "HH:MM"
-  slotDurationMinutes Int
+  slotDurationMinutes Int?          // set in the schedule wizard; no slots are generated while null
+  slotHorizonDays     Int           @default(20) // days ahead slots are generated — set by the manager
+  bookingWindowDays   Int           @default(20) // days ahead players can see and book; never above slotHorizonDays
   isDeleted            Boolean       @default(false)
   deletedAt             DateTime?
   createdAt              DateTime      @default(now())
@@ -1133,24 +1469,94 @@ model FieldVenue {
 
   slots SlotConfiguration[]
   teams Team[]
+  matches Match[]
   reviews Review[] @relation("ReviewTargetVenue")
+  openingWindows VenueOpeningWindow[]
+  priceBands     VenuePriceBand[]
+  priceRules     VenuePriceRule[]
+  closures       VenueClosure[]
 
   @@index([managerId])
   @@index([surfaceType, rating])   // /explore filter + sort path
   @@map("field_venues")
 }
 
+// Weekly schedule & special prices (Epic 3) — a venue's settings.
+// Saving the wizard or removing a rule deletes the old rows and writes the new
+// ones. Nothing points at these rows — every slot keeps its own copy of its
+// time and price — so they are deleted outright rather than soft-deleted.
+// All "HH:MM" values are Asia/Dhaka wall-clock times.
+
+model VenueOpeningWindow {
+  id        String     @id @default(uuid())
+  venueId   String
+  venue     FieldVenue @relation(fields: [venueId], references: [id], onDelete: Cascade)
+  dayOfWeek Int        // 0 = Sunday … 6 = Saturday; a day with no rows is an off day
+  opensAt   String     // "HH:MM"
+  closesAt  String     // "HH:MM"; earlier than opensAt = closes after midnight
+  createdAt DateTime   @default(now())
+
+  @@index([venueId, dayOfWeek])
+  @@map("venue_opening_windows")
+}
+
+model VenuePriceBand {
+  id           String     @id @default(uuid())
+  venueId      String
+  venue        FieldVenue @relation(fields: [venueId], references: [id], onDelete: Cascade)
+  name         String     // defaults: Morning, Afternoon, Evening, Night; freely renamed
+  startsAt     String     // "HH:MM"
+  endsAt       String     // "HH:MM"; earlier than startsAt = runs past midnight
+  price        Int        // integer BDT
+  weekendPrice Int?       // Friday and Saturday; null = same as price
+  createdAt    DateTime   @default(now())
+
+  @@index([venueId])
+  @@map("venue_price_bands")
+}
+
+model VenuePriceRule {
+  id        String         @id @default(uuid())
+  venueId   String
+  venue     FieldVenue     @relation(fields: [venueId], references: [id], onDelete: Cascade)
+  fromTime  String         // "HH:MM" — applies to slots starting at or after this…
+  toTime    String         // "HH:MM" — …and before this; earlier than fromTime = past midnight
+  scope     PriceRuleScope
+  startDate DateTime?      @db.Date // DATE: the day; DATE_RANGE: the first day; ALWAYS: null
+  endDate   DateTime?      @db.Date // DATE_RANGE: the last day, inclusive; otherwise null
+  price     Int            // integer BDT
+  createdAt DateTime       @default(now()) // the newer rule wins a tie within one scope
+
+  @@index([venueId, scope])
+  @@map("venue_price_rules")
+}
+
+model VenueClosure {
+  id        String     @id @default(uuid())
+  venueId   String
+  venue     FieldVenue @relation(fields: [venueId], references: [id], onDelete: Cascade)
+  startDate DateTime   @db.Date
+  endDate   DateTime   @db.Date // inclusive
+  reason    String
+  createdAt DateTime   @default(now())
+
+  @@index([venueId, startDate])
+  @@map("venue_closures")
+}
+
 model SlotConfiguration {
   id                     String         @id @default(uuid())
   fieldId                String
   field                  FieldVenue     @relation(fields: [fieldId], references: [id])
-  startTimeWindow        String         // "HH:MM"
-  endTimeWindow          String         // "HH:MM"
-  timeType               SlotTimeType
+  slotDate               DateTime       @db.Date // Dhaka business day of the opening window that produced it
+  startsAt               DateTime       // real start instant (UTC)
+  endsAt                 DateTime       // real end instant (UTC)
+  timeType               SlotTimeType   // fixed standard window of startsAt — the player filter
   baseStandardPrice      Int            // integer BDT
   promotionalOfferPrice  Int?
   lifecycle              SlotLifecycle  @default(AVAILABLE)
   holdExpiresAt          DateTime?
+  isOverridden           Boolean        @default(false) // hand-edited or one-off; schedule edits leave it alone
   isDeleted              Boolean        @default(false)
   deletedAt              DateTime?
   createdAt              DateTime       @default(now())
@@ -1159,9 +1565,10 @@ model SlotConfiguration {
   bookingContracts BookingContract[]
   teams            Team[]
 
-  @@index([fieldId])
-  @@index([fieldId, startTimeWindow])  // availability grid ordering
+  @@index([fieldId, slotDate])         // availability grid by day
   @@index([lifecycle])                 // hold-expiry sweep
+  // Partial unique index over (fieldId, startsAt) WHERE "isDeleted" = false
+  // added via a raw SQL migration — keeps the rolling generator idempotent (§10.1).
   @@map("slot_configurations")
 }
 
@@ -1171,13 +1578,10 @@ model BookingContract {
   id                String        @id @default(uuid())
   slotId            String
   slot              SlotConfiguration @relation(fields: [slotId], references: [id])
-  scouterId         String
-  scouter           User          @relation("ContractScouter", fields: [scouterId], references: [id])
-  playerId          String
-  player            User          @relation("ContractPlayer", fields: [playerId], references: [id])
+  bookerId          String        // pays for the slot and captains its team (Epic 2)
+  booker            User          @relation(fields: [bookerId], references: [id])
   status            BookingStatus @default(HELD)
-  agreedAt          DateTime      @default(now())
-  kickoffTimestamp  DateTime
+  kickoffTimestamp  DateTime      // copied from slot.startsAt at claim time
   cancelledById     String?
   flaggedToAdmin    Boolean       @default(false)
 
@@ -1196,11 +1600,13 @@ model BookingContract {
   createdAt         DateTime      @default(now())
   updatedAt         DateTime      @updatedAt
 
-  reviews  Review[]
+  team     Team?
+  match    Match?
   alerts   AdminAlert[]
   notifications Notification[]
 
   @@index([slotId])
+  @@index([bookerId])
   @@index([status])
   // Partial unique index over (slotId) WHERE status IN ('HELD','CONFIRMED')
   // added via a follow-up raw SQL migration — see §6, Anti-Double-Sell.
@@ -1213,13 +1619,10 @@ model Review {
   id                String           @id @default(uuid())
   authorId          String
   author            User             @relation("ReviewAuthor", fields: [authorId], references: [id])
-  targetType        ReviewTargetType
-  targetVenueId     String?
-  targetVenue       FieldVenue?      @relation("ReviewTargetVenue", fields: [targetVenueId], references: [id])
-  targetPlayerId    String?
-  targetPlayer      User?            @relation("ReviewTargetPlayer", fields: [targetPlayerId], references: [id])
-  bookingContractId String?
-  bookingContract   BookingContract? @relation(fields: [bookingContractId], references: [id])
+  venueId           String           // venue reviews only — player feedback is an Endorsement (Epic 10)
+  venue             FieldVenue       @relation("ReviewTargetVenue", fields: [venueId], references: [id])
+  matchId           String?          // the author's match at this venue that unlocked the review; nulled if pruned
+  match             Match?           @relation(fields: [matchId], references: [id], onDelete: SetNull)
   rating            Int              // 1–5, validated at the service layer
   comment           String
   isDeleted         Boolean          @default(false)
@@ -1227,47 +1630,56 @@ model Review {
   createdAt         DateTime         @default(now())
   updatedAt         DateTime         @updatedAt
 
-  // Exactly one of targetVenueId / targetPlayerId is set, matching targetType.
-  // Enforced in the service layer (Postgres CHECK constraints aren't expressed
-  // in the Prisma DSL, so this is validated in services/review/ before insert).
-
+  @@unique([authorId, venueId]) // one review per player per venue; editing updates this row
+  @@index([venueId])
   @@map("reviews")
 }
 
 // ── Teams & matchmaking ─────────────────────────────────────────────────
 
 model Team {
-  id          String       @id @default(uuid())
-  captainId   String
-  captain     User         @relation("TeamCaptain", fields: [captainId], references: [id])
-  fieldId     String
-  field       FieldVenue   @relation(fields: [fieldId], references: [id])
-  slotId      String
-  slot        SlotConfiguration @relation(fields: [slotId], references: [id])
-  format      PlayerFormat
-  rosterLimit Int          // derived from format, e.g. FORMAT_6V6 -> 12
-  isDeleted   Boolean      @default(false)
-  deletedAt   DateTime?
-  createdAt   DateTime     @default(now())
-  updatedAt   DateTime     @updatedAt
+  id                String       @id @default(uuid())
+  bookingContractId String       @unique // one team per booking, created when the booking is confirmed (Epic 2)
+  bookingContract   BookingContract @relation(fields: [bookingContractId], references: [id])
+  captainId         String       // = the booking's bookerId
+  captain           User         @relation("TeamCaptain", fields: [captainId], references: [id])
+  fieldId           String       // copied from the booking's slot; a booking's slot never changes
+  field             FieldVenue   @relation(fields: [fieldId], references: [id])
+  slotId            String       // copied from the booking
+  slot              SlotConfiguration @relation(fields: [slotId], references: [id])
+  name              String?      // optional; shown on match log cards
+  isRecruiting      Boolean      @default(false) // listed on the Difficulty Ladder; accepts join requests
+  format            PlayerFormat
+  rosterLimit       Int          // derived from format, e.g. FORMAT_6V6 -> 12
+  isDeleted         Boolean      @default(false)
+  deletedAt         DateTime?
+  createdAt         DateTime     @default(now())
+  updatedAt         DateTime     @updatedAt
 
   memberships    TeamMembership[]
   joinRequests   TeamJoinRequest[]
+  homeMatch      Match?            @relation("MatchHomeTeam")
+  awayMatch      Match?            @relation("MatchAwayTeam") // Phase 2 VS matches
+  logEntries     MatchLogEntry[]
+  notifications  Notification[]
 
   @@index([captainId])
   @@map("teams")
 }
 
 model TeamMembership {
-  id       String          @id @default(uuid())
-  teamId   String
-  team     Team            @relation(fields: [teamId], references: [id])
-  playerId String
-  player   User            @relation(fields: [playerId], references: [id])
-  role     TeamMemberRole  @default(MEMBER)
-  joinedAt DateTime        @default(now())
+  id        String          @id @default(uuid())
+  teamId    String
+  team      Team            @relation(fields: [teamId], references: [id])
+  playerId  String
+  player    User            @relation(fields: [playerId], references: [id])
+  role      TeamMemberRole  @default(MEMBER)
+  matchDate DateTime        @db.Date // copied from the slot's slotDate; backs the one-match-per-day index
+  joinedAt  DateTime        @default(now())
 
   @@unique([teamId, playerId])
+  // Partial unique index over (playerId, matchDate) WHERE role <> 'CAPTAIN'
+  // added via a raw SQL migration — see Epic 2, one match per day.
   @@map("team_memberships")
 }
 
@@ -1285,12 +1697,119 @@ model TeamJoinRequest {
   @@map("team_join_requests")
 }
 
+// ── Match log & result verification (Epic 9) ───────────────────────────
+//
+// Hard-deleted by the history limit, not soft-deleted: a Match goes when the
+// last participant's log entry is pruned, taking its result rows with it.
+
+model Match {
+  id                   String            @id @default(uuid())
+  bookingContractId    String            @unique
+  bookingContract      BookingContract   @relation(fields: [bookingContractId], references: [id])
+  homeTeamId           String            @unique
+  homeTeam             Team              @relation("MatchHomeTeam", fields: [homeTeamId], references: [id])
+  awayTeamId           String?           @unique // Phase 2 VS matches; null in Phase 1
+  awayTeam             Team?             @relation("MatchAwayTeam", fields: [awayTeamId], references: [id])
+  venueId              String
+  venue                FieldVenue        @relation(fields: [venueId], references: [id])
+
+  // Snapshots taken when the match is logged, so a card reads the same after renames or deletions
+  kickoffAt            DateTime
+  venueName            String
+  homeTeamName         String?
+  captainName          String
+  format               PlayerFormat
+  averageOverall       Int               // team average; mapped to a Difficulty Ladder tier for display
+
+  resultStatus         MatchResultStatus @default(AWAITING_RESULT)
+  resultWindowOpenedAt DateTime          // match end, or the dispute notice for a resubmission
+  resultWindowClosesAt DateTime          // opened + 7 days; per-person next-kickoff cut-offs are checked on submit
+  resultFinalizedAt    DateTime?
+  createdAt            DateTime          @default(now())
+  updatedAt            DateTime          @updatedAt
+
+  logEntries    MatchLogEntry[]
+  submissions   MatchResultSubmission[]
+  endorsements  Endorsement[]
+  reviews       Review[]
+  notifications Notification[]
+
+  @@index([resultStatus, resultWindowClosesAt]) // deadline sweep
+  @@map("matches")
+}
+
+model MatchLogEntry {
+  id        String    @id @default(uuid())
+  matchId   String
+  match     Match     @relation(fields: [matchId], references: [id], onDelete: Cascade)
+  playerId  String
+  player    User      @relation(fields: [playerId], references: [id])
+  teamId    String    // the player's side; Phase 2 H/A compares this with Match.homeTeamId
+  team      Team      @relation(fields: [teamId], references: [id])
+  isCaptain Boolean   @default(false) // shows the "C" label
+  pinnedAt  DateTime? // pinned entries (max 5) are exempt from the 20-entry limit
+  createdAt DateTime  @default(now())
+
+  @@unique([matchId, playerId])
+  @@index([playerId, pinnedAt, createdAt]) // ledger read + pruning
+  @@map("match_log_entries")
+}
+
+model MatchResultSubmission {
+  id            String   @id @default(uuid())
+  matchId       String
+  match         Match    @relation(fields: [matchId], references: [id], onDelete: Cascade)
+  attempt       Int      // 1 = submission, 2 = resubmission
+  submittedById String
+  submittedBy   User     @relation(fields: [submittedById], references: [id])
+  homeScore     Int
+  awayScore     Int
+  voteClosesAt  DateTime // +24h on attempt 1, +72h on attempt 2
+  createdAt     DateTime @default(now())
+
+  playerStats MatchResultPlayerStat[]
+  votes       MatchResultVote[]
+
+  @@unique([matchId, attempt])
+  @@index([voteClosesAt]) // vote-close sweep
+  @@map("match_result_submissions")
+}
+
+model MatchResultPlayerStat {
+  id           String                @id @default(uuid())
+  submissionId String
+  submission   MatchResultSubmission @relation(fields: [submissionId], references: [id], onDelete: Cascade)
+  playerId     String
+  player       User                  @relation(fields: [playerId], references: [id])
+  goals        Int                   @default(0)
+  assists      Int                   @default(0)
+  isStarPlayer Boolean               @default(false)
+
+  @@unique([submissionId, playerId])
+  @@map("match_result_player_stats")
+}
+
+model MatchResultVote {
+  id           String                @id @default(uuid())
+  submissionId String
+  submission   MatchResultSubmission @relation(fields: [submissionId], references: [id], onDelete: Cascade)
+  voterId      String
+  voter        User                  @relation(fields: [voterId], references: [id])
+  value        VoteValue
+  createdAt    DateTime              @default(now())
+  updatedAt    DateTime              @updatedAt
+
+  @@unique([submissionId, voterId]) // one vote per participant per submission; changeable until close
+  @@map("match_result_votes")
+}
+
 // ── Clubs (Epic 7) ─────────────────────────────────────────────────────
 
 model Club {
   id          String       @id @default(uuid())
   name        String       @unique           // 3–30 chars, platform-wide unique
-  tag         String       @unique           // 3–5 uppercase letters, editable once
+  tag         String       @unique           // 3–5 uppercase letters
+  tagChangedAt DateTime?                     // null = the one allowed tag change is still unused
   description String?      @db.VarChar(200)
   ownerId     String
   owner       User         @relation("ClubOwner", fields: [ownerId], references: [id])
@@ -1336,6 +1855,8 @@ model ClubInvite {
   createdAt DateTime            @default(now())
   updatedAt DateTime            @updatedAt
 
+  notifications Notification[]
+
   @@unique([clubId, inviteeId, direction]) // one pending invite per direction per target
   @@index([status, expiresAt])             // expiry sweep query
   @@map("club_invites")
@@ -1351,8 +1872,9 @@ model ChatRoom {
   name      String?                            // display name, used for CLUB rooms
   createdAt DateTime     @default(now())
 
-  messages ChatMessage[]
-  members  ChatRoomMember[]
+  messages      ChatMessage[]
+  members       ChatRoomMember[]
+  notifications Notification[]
 
   @@map("chat_rooms")
 }
@@ -1417,9 +1939,19 @@ model Notification {
   user              User              @relation(fields: [userId], references: [id])
   type              NotificationType
   message           String
-  relatedContractId String?
-  relatedContract   BookingContract?  @relation(fields: [relatedContractId], references: [id])
-  read              Boolean           @default(false)
+  relatedContractId   String?
+  relatedContract     BookingContract?  @relation(fields: [relatedContractId], references: [id])
+  // One of these is set depending on `type`. SetNull because club invites and
+  // matches are hard-deleted by design and a notification must not block that.
+  relatedTeamId       String?
+  relatedTeam         Team?             @relation(fields: [relatedTeamId], references: [id], onDelete: SetNull)
+  relatedMatchId      String?
+  relatedMatch        Match?            @relation(fields: [relatedMatchId], references: [id], onDelete: SetNull)
+  relatedClubInviteId String?
+  relatedClubInvite   ClubInvite?       @relation(fields: [relatedClubInviteId], references: [id], onDelete: SetNull)
+  relatedChatRoomId   String?
+  relatedChatRoom     ChatRoom?         @relation(fields: [relatedChatRoomId], references: [id], onDelete: SetNull)
+  read                Boolean           @default(false)
   isDeleted         Boolean           @default(false)
   deletedAt         DateTime?
   createdAt         DateTime          @default(now())
@@ -1454,9 +1986,32 @@ model PasswordResetToken {
   @@map("password_reset_tokens")
 }
 
+// ── Public forms (§5.2) ─────────────────────────────────────────────────
+//
+// Append-only records — no soft delete, same reasoning as the audit rows.
+
+model ContactMessage {
+  id        String   @id @default(uuid())
+  name      String
+  email     String
+  message   String
+  createdAt DateTime @default(now())
+
+  @@index([createdAt])
+  @@map("contact_messages")
+}
+
+model NewsletterSubscriber {
+  id        String   @id @default(uuid())
+  email     String   @unique // a repeat sign-up is a no-op
+  createdAt DateTime @default(now())
+
+  @@map("newsletter_subscribers")
+}
+
 // ═══════════════════════════════════════════════════════════════════════
 //  EXTENSION MODELS  —  Phase 2 / 3
-//  Everything above satisfies SCIC-13 in full. Everything below exists to
+//  Everything above is the core (Phase 1) schema. Everything below exists to
 //  make the system operationally correct under retries, restarts, and
 //  concurrent load. Prisma does not care about declaration order, so these
 //  are grouped here rather than interleaved above.
@@ -1486,7 +2041,7 @@ enum OAuthProvider {
   GOOGLE
 }
 
-// ── Refresh token rotation with reuse detection (§4 / SCIC-13 §4.1) ─────
+// ── Refresh token rotation with reuse detection (§4) ─────
 //
 // Refresh tokens are stored HASHED, never plaintext — a database leak must
 // not hand over live sessions. `familyId` groups every token descended from
@@ -1626,14 +2181,29 @@ model WebhookDelivery {
 - **One club per player** — enforced by `@@unique([userId])` on `ClubMembership`. Prisma's unique constraint fires before the application layer can create a second membership. Attempting to join a second club returns a `409`.
 - **Chat room bootstrap** — when a Club is created, the service layer creates a `ChatRoom` row (type `CLUB`, `clubId` set) and a `ChatRoomMember` row for the owner in the same transaction. The global room is a single seeded row (type `GLOBAL`, `clubId` null), created once in the seed script, never re-created.
 - **DM room identity** — a Direct Message room (type `DIRECT`) is created on the first message between two users. Before creation, the service checks for an existing `DIRECT` room where both user IDs appear in `ChatRoomMember`. If found, it reuses it; if not, it creates one with both members. This prevents duplicate DM threads.
-- **Global room 200-message hard-delete** — enforced in `ChatService.postGlobal()`: after inserting the new message, a second statement `DELETE FROM chat_messages WHERE room_id = $globalRoomId AND id NOT IN (SELECT id FROM chat_messages WHERE room_id = $globalRoomId ORDER BY created_at DESC LIMIT 200)` runs in the same transaction. Prisma raw query used because the Prisma DSL cannot express this conditional delete in one round-trip. Same logic applies to club rooms (`ChatService.postClub()`).
+- **Global room 200-message hard-delete** — enforced in `ChatService.postGlobal()`: after inserting the new message, a second statement `DELETE FROM chat_messages WHERE "roomId" = $globalRoomId AND id NOT IN (SELECT id FROM chat_messages WHERE "roomId" = $globalRoomId ORDER BY "createdAt" DESC LIMIT 200)` runs in the same transaction. Prisma raw query used because the Prisma DSL cannot express this conditional delete in one round-trip. Same logic applies to club rooms (`ChatService.postClub()`).
 - **Club invite uniqueness** — `@@unique([clubId, inviteeId, direction])` prevents a club from sending a second pending invite to the same player, or a player from submitting a second join request to the same club.
 - **Stripe fields** — `stripePaymentIntentId` is `String?` and only populated for `paymentGateway = STRIPE`. SSLCommerz contracts leave it null. Both fields co-exist on `BookingContract` rather than using a polymorphic table, because the contract model is already the single source of truth for a booking's financial state and a join would add a round-trip on every read.
 - **Currency** — all `amount` and price fields are integer BDT. No floats near money, and no minor unit, because SSLCommerz's local rails settle in whole Taka. `currency` is retained on `BookingContract` for forward-compatibility but is not user-selectable.
-- **Timezone** — every timestamp is `timestamptz` stored in UTC. All `"HH:MM"` fields are interpreted in Asia/Dhaka (UTC+6) at render and cutoff-calculation time. The 2-hour late-pull-out and 10-minute hold-window checks compare against server UTC `now()` through that fixed offset, never client local time — a device with a wrong clock must not be able to dodge a cancellation penalty.
-- **The partial unique index is not in this file.** `CREATE UNIQUE INDEX ... ON booking_contracts (slot_id) WHERE status IN ('HELD','CONFIRMED')` ships as a hand-written migration, because Prisma's DSL cannot express partial indexes. It is the single most important constraint in the database (§6.2).
+- **Timezone** — every timestamp is `timestamptz` stored in UTC. The only `"HH:MM"` fields left are the schedule's opening windows, price bands, and special prices, which are Asia/Dhaka (UTC+6) wall-clock times; the generator turns them into real `startsAt`/`endsAt` instants. `slotDate` and `TeamMembership.matchDate` are Dhaka business days. The 2-hour late-pull-out, 10-minute hold-window, and Epic 9 result-window checks compare stored instants against server UTC `now()`, never client local time — a device with a wrong clock must not be able to dodge a cancellation penalty.
+- **Raw SQL uses quoted camelCase column names.** `@@map` renames tables only; fields keep their Prisma names as column names, so raw SQL writes `"slotId"` and `"createdAt"`, never `slot_id`.
+- **The partial unique indexes are not in this file.** Prisma's DSL cannot express "unique, but only for rows matching a condition", so three ship as hand-written SQL: create the migration with `prisma migrate dev --create-only`, paste these lines into its `migration.sql`, then apply it.
+
+  ```sql
+  CREATE UNIQUE INDEX booking_active_slot  ON booking_contracts   ("slotId")               WHERE status IN ('HELD','CONFIRMED');
+  CREATE UNIQUE INDEX one_match_per_day    ON team_memberships    ("playerId", "matchDate") WHERE role <> 'CAPTAIN';
+  CREATE UNIQUE INDEX live_slot_start_time ON slot_configurations ("fieldId", "startsAt")   WHERE "isDeleted" = false;
+  ```
+
+  - `booking_active_slot` — a slot sells once. The single most important constraint in the database (§6.2).
+  - `one_match_per_day` — catches two captains accepting the same player in the same second (Epic 2). Captains are excluded so a booker can still book more than one slot in a day.
+  - `live_slot_start_time` — the daily slot job can run twice without duplicating slots, while a soft-deleted old slot does not block recreating that time after a schedule edit. The generator also skips any new slot that would overlap a held, booked, or hand-edited slot (Epic 3).
 - **Soft delete is enforced by a Prisma client extension**, not by remembering `where: { isDeleted: false }` at every call site. `PrismaService` installs a `$extends` query override that injects the filter on soft-deletable models and rewrites `delete` into `update`. Admin restore flows opt out explicitly, which makes every bypass greppable.
-- **Review target validation** — exactly one of `targetVenueId` / `targetPlayerId` is set, matching `targetType`. Postgres `CHECK` constraints are not expressible in the Prisma DSL, so this is validated in `ReviewsService` before insert _and_ backed by a raw-SQL check constraint in migration, for the same defence-in-depth reason as the partial index.
+- **Review eligibility** — reviews are for venues only; feedback on players is an `Endorsement` (Epic 10). A player can review a venue while they have a match there in their history (Epic 9, Rate the turf). `@@unique([authorId, venueId])` keeps it to one review per player per venue: editing updates that row, and writing again after deleting restores it rather than creating a second one.
+- **One team per booking** — `Team.bookingContractId` is unique. The team and its `CAPTAIN` membership are created in the same transaction that confirms the booking. A booking's slot never changes, so `Team.slotId`/`fieldId` and `TeamMembership.matchDate` are safe copies.
+- **Match-log pruning** — removing a player's oldest unpinned `MatchLogEntry` never touches their `PlayerProfile` counters. When a `Match` has no entries left it is hard-deleted with its submissions, stats, and votes (cascade); endorsements, reviews, and notifications that pointed at it keep their rows with `matchId` set to null.
+- **Stored ratings** — `PlayerAttribute.value` and `PlayerProfile.overallRating` are stored results of the Epic 10 calculation, refreshed when an endorsement is added or removed, when an admin changes rating settings, and by the daily 2-year sweep. Ratings per position are computed on read from those values and the `PositionWeight` rows.
+- **Notification targets** — `relatedTeamId`, `relatedMatchId`, `relatedClubInviteId`, and `relatedChatRoomId` use `onDelete: SetNull`, because club invites and matches are hard-deleted by design and a notification must not block that.
 
 ### 10.2 Shared Contracts — `packages/contracts`
 
@@ -1647,7 +2217,6 @@ import { z } from "zod";
 
 export const createBookingInput = z.object({
   slotId: z.string().uuid(),
-  teamId: z.string().uuid().optional(),
   notes: z.string().max(500).optional(),
 });
 
@@ -1665,6 +2234,7 @@ export const bookingStatus = z.enum([
 export const bookingResponse = z.object({
   id: z.string().uuid(),
   slotId: z.string().uuid(),
+  teamId: z.string().uuid().nullable(), // the team created on confirmation (Epic 2); null while HELD
   status: bookingStatus,
   amount: z.number().int(), // integer BDT — never a float
   currency: z.literal("BDT"),
@@ -1701,12 +2271,9 @@ The browser gets instant field-level validation and the server independently re-
 
 ### 11.1 Two Surfaces, One Service Layer
 
-> [!WARNING]
-> **SCIC/COURSE-DRIVEN — REVIEW FOR REMOVAL:** The REST "REQUIRED" framing tied to grader consumption below is assignment-deliverable language.
-
 | Surface                | Path      | Consumers                                                        |
 | ---------------------- | --------- | ---------------------------------------------------------------- |
-| **REST** `[REQUIRED]`  | `/api/*`  | Graders, Server Component reads, SSLCommerz IPN, future partners |
+| **REST** `[REQUIRED]`  | `/api/*`  | Server Component reads, SSLCommerz IPN, future partners |
 | **tRPC** `[EXTENSION]` | `/trpc/*` | The Next.js app's own authenticated screens                      |
 | **gRPC** `[EXTENSION]` | internal  | `apps/realtime` → `apps/api`                                     |
 
@@ -1718,7 +2285,7 @@ All three are **transports**. Each parses input, calls a service method, and ret
 { "success": true, "message": "Booking confirmed successfully", "data": {} }
 ```
 
-Produced globally by `ResponseEnvelopeInterceptor` on success and `AllExceptionsFilter` on error. No controller ever constructs it by hand. Failures set `success: false`, `data: null`, and add an `errors` array for field-level validation detail.
+Produced globally by `ResponseEnvelopeInterceptor` on success and `AllExceptionsFilter` on error. No controller ever constructs it by hand. The one exception is the manager's CSV export (§11.8), which is a file download rather than JSON. Failures set `success: false`, `data: null`, and add an `errors` array for field-level validation detail.
 
 Status codes: `400` validation · `401` unauthenticated · `403` forbidden / wrong role / frozen account · `404` not found · `409` conflict (slot taken, duplicate email) · `422` business-rule violation · `429` rate-limited · `500` unexpected.
 
@@ -1750,9 +2317,14 @@ Status codes: `400` validation · `401` unauthenticated · `403` forbidden / wro
 | GET    | `/`                           | Public                   | List / search — status, position, difficulty tier, paginated  |
 | GET    | `/:id`                        | Public                   | Profile with attributes and endorsement counts                |
 | POST   | `/`                           | requireAuth (self, once) | Create `PlayerProfile` + 6 `PlayerAttribute` rows             |
-| PATCH  | `/:id`                        | requireAuth (self)       | Mutable fields only; frozen attribute values rejected         |
-| POST   | `/:id/endorse/:attributeCode` | requireAuth              | Create endorsement; recalculates value at 10 unique endorsers |
+| PATCH  | `/:id`                        | requireAuth (self)       | Mutable fields only (positions, height, weight, …); frozen attribute values rejected |
+| POST   | `/:id/endorsements`           | requireAuth              | Endorse (Epic 10) — body: `matchId`, `overall`, six scores, traits, optional `comment`, `isAnonymous`. `422` unless both played that accepted match and the caller has not yet endorsed this player for it |
+| GET    | `/:id/endorsements`           | Public                   | Endorsements with approved comments; anonymous ones without the endorser |
+| PUT    | `/:id/locked-position`        | requireAuth (self)       | Lock a preferred position, or clear the lock with `null`      |
 | GET    | `/:id/analytics`              | Public                   | Radar + match history aggregates                              |
+| GET    | `/:id/match-log`              | Public                   | Match log (Epic 9) — pinned first, then accepted results and Played for fun |
+| PUT    | `/:id/match-log/:entryId/pin` | requireAuth (self)       | Pin an entry — `422` when 5 are already pinned                |
+| DELETE | `/:id/match-log/:entryId/pin` | requireAuth (self)       | Unpin — the entry rejoins the 20-most-recent list             |
 | DELETE | `/:id`                        | self or admin            | Soft delete                                                   |
 
 ### 11.6 Venues — `/api/venues`
@@ -1766,54 +2338,67 @@ Status codes: `400` validation · `401` unauthenticated · `403` forbidden / wro
 | PATCH  | `/:id`           | owner or admin    | Update                                             |
 | DELETE | `/:id`           | owner or admin    | Soft delete                                        |
 
-### 11.7 Slots — `/api/venues/:venueId/slots`
+### 11.7 Schedule & Slots
 
-| Method | Path             | Auth           | Description                                       |
-| ------ | ---------------- | -------------- | ------------------------------------------------- |
-| GET    | `/`              | Public         | Availability grid — filter by date and `timeType` |
-| GET    | `/api/slots/:id` | Public         | Single slot                                       |
-| POST   | `/generate`      | owner          | **Automated Serial Grid Drop** — bulk create      |
-| PATCH  | `/api/slots/:id` | owner or admin | Inline edit price / promo / block                 |
-| DELETE | `/api/slots/:id` | owner or admin | Soft delete                                       |
+Routine slots are never created by hand — the rolling generator builds them from the schedule (Epic 3). The only manual create is a one-off slot.
+
+| Method | Path                                    | Auth           | Description                                                                    |
+| ------ | --------------------------------------- | -------------- | ------------------------------------------------------------------------------ |
+| GET    | `/api/venues/:venueId/schedule`         | owner or admin | Opening windows, price bands, slot length, days generated and shown, closures   |
+| POST   | `/api/venues/:venueId/schedule/preview` | owner          | One-week preview of a draft schedule, with bands and unused minutes — writes nothing |
+| PUT    | `/api/venues/:venueId/schedule`         | owner          | Save the schedule, slot length, and days generated and shown; rebuilds future un-edited `AVAILABLE` slots |
+| POST   | `/api/venues/:venueId/closures`         | owner          | Close a date or range; returns any bookings inside it for cancellation (§6.4)  |
+| DELETE | `/api/venues/:venueId/closures/:id`     | owner          | Reopen; slots in the horizon are rebuilt immediately                           |
+| GET    | `/api/venues/:venueId/price-rules`      | owner or admin | Special prices (Epic 3)                                                        |
+| POST   | `/api/venues/:venueId/price-rules`      | owner          | Add a special price — one date, a date range, or always; reprices matching available slots |
+| DELETE | `/api/venues/:venueId/price-rules/:id`  | owner          | Remove it; matching available slots fall back to the next price that applies   |
+| GET    | `/api/venues/:venueId/slots`            | Public         | Availability grid — filter by date range and `timeType`; players see only the days the manager shows |
+| POST   | `/api/venues/:venueId/slots`            | owner          | One-off slot outside the schedule — marked `isOverridden`; `409` if it overlaps |
+| GET    | `/api/slots/:id`                        | Public         | Single slot                                                                    |
+| PATCH  | `/api/slots/:id`                        | owner or admin | Promo / block — sets `isOverridden`; `409` on a held or booked slot. Price changes go through special prices |
+| PATCH  | `/api/slots/bulk`                       | owner or admin | The same edit applied to a selected set of slot IDs; held or booked ones are skipped and listed in the response |
+| DELETE | `/api/slots/:id`                        | owner or admin | Soft delete — `409` on a held or booked slot                                   |
 
 ### 11.8 Bookings — `/api/bookings`
 
 | Method | Path            | Auth                      | Description                                        |
 | ------ | --------------- | ------------------------- | -------------------------------------------------- |
 | GET    | `/`             | requireAuth               | Caller's bookings, scoped by role                  |
-| GET    | `/:id`          | party or admin            | Single contract                                    |
+| GET    | `/export`       | role TURF_MANAGER         | CSV of bookings at the caller's venues for a date range — `text/csv`, outside the envelope (§11.2) |
+| GET    | `/:id`          | booker, venue manager, or admin | Single contract                              |
 | POST   | `/`             | player + verified         | **Atomic slot claim** → `HELD` contract (§6.2)     |
-| POST   | `/:id/checkout` | player                    | Initiate SSLCommerz, return `GatewayPageURL`       |
+| POST   | `/:id/detect-gateway` | booker              | Recommend `SSLCOMMERZ` or `STRIPE` (§6.5)          |
+| POST   | `/:id/checkout` | booker                    | Initiate the chosen gateway — SSLCommerz `GatewayPageURL` or Stripe `clientSecret` (§6.5) |
 | POST   | `/ipn`          | Public (server-to-server) | **Idempotent** — validate `val_id`, confirm (§6.3) |
-| PATCH  | `/:id/cancel`   | party or manager          | Refund-gated state machine (§6.4)                  |
+| PATCH  | `/:id/cancel`   | booker or venue manager   | Refund-gated state machine (§6.4); dissolves the booking's team |
 | DELETE | `/:id`          | admin                     | Soft delete — record cleanup only                  |
 
 `POST /api/bookings/ipn` is the highest-risk endpoint in the system: unauthenticated by necessity, mutates payment state, and is delivered at least once. It validates independently against SSLCommerz rather than trusting the payload, is keyed for idempotency, and always returns `200` on a duplicate so the gateway stops retrying.
 
 ### 11.9 Teams, Reviews, Notifications, Admin
 
-**`/api/teams`** — full CRUD, plus `POST /:id/requests` (create join request or captain offer) and `PATCH /:id/requests/:requestId` (accept/decline → creates `TeamMembership` on accept). `GET /` powers the Difficulty Sorting Ladder.
+**`/api/teams`** — a team is created automatically when its booking is confirmed (Epic 2), so there is no public create. `GET /` powers the Difficulty Sorting Ladder (recruiting teams only); `GET /:id`; `PATCH /:id` (captain — name, recruiting toggle); `PUT /:id/vice-captains` (captain — up to 2 roster members, until kickoff). `POST /:id/requests` creates a join request (player) or an offer (captain only). `PATCH /:id/requests/:requestId` accepts or declines — the captain or a VC for join requests, the invited player for offers; accepting creates the `TeamMembership` and invalidates the player's other pending requests and offers for that day in the same transaction. `DELETE /:id/members/me` withdraws (cooldown and late-pull-out rules, Epic 2). A team is soft-deleted when its booking is cancelled.
 
-**`/api/reviews`** — full CRUD. `GET /?targetVenueId=` or `?targetPlayerId=` feeds the rating aggregator. Service validates exactly one target is set.
+**`/api/reviews`** — venue reviews only; feedback on players is an endorsement (Epic 10). Full CRUD: `POST` creates the caller's review of a venue, or updates it if one exists — one per player per venue. `GET /?venueId=` feeds the rating aggregator. The service checks the author has a match at that venue in their history (§10.1).
 
 **`/api/notifications`** — `GET /` (caller's feed), `PATCH /:id/read`, `PATCH /read-all`.
 
-**`/api/admin`** — `GET/PATCH /alerts` (Dispute Center), `PATCH /users/:id/status` (freeze/limit/ban), `GET /metrics` (platform aggregates), `GET /queues` (Bull Board mount) `[EXTENSION]`.
+**`/api/admin`** — `GET/PATCH /alerts` (Dispute Center), `PATCH /users/:id/status` (freeze/limit/ban), `GET /metrics` (platform aggregates), `GET /queues` (Bull Board mount) `[EXTENSION]`. Rating settings (Epic 10): `GET/PUT /rating-settings`; `PUT /position-weights/:position` (`422` unless the six weights sum to 1.00); `/traits` CRUD (retire rather than delete); `GET /endorsements?commentStatus=PENDING` and `PATCH /endorsements/:id/comment` (approve or reject); `DELETE /endorsements/:id` (remove an endorsement; the player is recalculated).
 
-**Public forms** — `POST /api/contact`, `POST /api/newsletter`. Called from Server Actions, IP-rate-limited at 5/hour.
+**Public forms** — `POST /api/contact` stores a `ContactMessage` and forwards it to the support inbox through Resend; `POST /api/newsletter` adds a `NewsletterSubscriber` (a repeat sign-up is a no-op). Called from Server Actions, IP-rate-limited at 5/hour.
 
 **Uploads** — `POST /api/uploads/signature` returns a Cloudinary signed-upload payload. The browser uploads directly to Cloudinary; no binary passes through Node and the API secret never leaves the server.
 
 **Webhooks** `[EXTENSION]` — `/api/webhooks/subscriptions` full CRUD, `POST /:id/test` fires a test delivery, `GET /:id/deliveries` returns the attempt log.
 
-### 11.11 Clubs — `/api/clubs`
+### 11.10 Clubs — `/api/clubs`
 
 | Method | Path | Auth | Description |
 |---|---|---|---|
 | GET | `/` | Public | Browse clubs — search by name/tag, filter by privacy (Open only for public), paginated |
 | GET | `/:id` | Public | Club profile: name, tag, description, member roster, avg. rating |
 | POST | `/` | Player | Create club — 409 if caller already has a `ClubMembership` |
-| PATCH | `/:id` | Owner | Update name, tag (once), description, privacy |
+| PATCH | `/:id` | Owner | Update name, tag, description, privacy — the tag can change once (sets `tagChangedAt`; `422` after that) |
 | DELETE | `/:id` | Owner | Disband — soft-deletes `Club`, hard-deletes all `ClubMembership` and `ClubInvite` rows |
 | GET | `/:id/members` | Member | Roster with roles and join dates |
 | PATCH | `/:id/members/:userId/role` | Owner | Promote/demote between ADMIN and MEMBER; cannot demote self |
@@ -1827,7 +2412,7 @@ Status codes: `400` validation · `401` unauthenticated · `403` forbidden / wro
 - `POST /api/clubs` checks `ClubMembership` uniqueness before inserting; returns `409 You are already a member of a club` if the caller has a row.
 - Invite send checks that the target player has no existing `ClubMembership` and no pending invite from this club in the same direction; returns `409` otherwise.
 
-### 11.12 Stripe Webhooks — `/api/stripe/webhook`
+### 11.11 Stripe Webhooks — `/api/stripe/webhook`
 
 | Method | Path | Auth | Description |
 |---|---|---|---|
@@ -1835,7 +2420,7 @@ Status codes: `400` validation · `401` unauthenticated · `403` forbidden / wro
 
 `POST /api/stripe/webhook` is structured identically to `POST /api/bookings/ipn`: public by necessity, mutates payment state, at-least-once delivery. It validates the Stripe-Signature header before reading the body, inserts into `idempotency_keys`, and always returns `200` on a duplicate.
 
-### 11.13 Chat — `/api/chat`
+### 11.12 Chat — `/api/chat`
 
 **Global room:**
 
@@ -1864,20 +2449,36 @@ Status codes: `400` validation · `401` unauthenticated · `403` forbidden / wro
 
 **Rate limiting:** global room posts at 1/2 s per user; DM sends at 10/min per sender — both Redis-keyed via `@nestjs/throttler`.
 
-### 11.10 tRPC Router Shape `[EXTENSION]`
+### 11.13 Matches — `/api/matches`
+
+| Method | Path | Auth | Description |
+|---|---|---|---|
+| GET | `/:id` | participant or admin | Match card data, result status, the submission being voted on, and the caller's vote |
+| POST | `/:id/result` | captain or VC with access (Epic 9) | Submit or resubmit — body: `{ homeScore, awayScore, playerStats[] }`. `422` when the caller's window has closed or the one resubmission is used |
+| PUT | `/:id/result/vote` | participant other than the submitter | Body: `{ value: 'UP' \| 'DOWN' }` — upserts the caller's vote while the window is open |
+
+**Guard notes:**
+- Submission access is evaluated on the request: the caller is the captain or a VC, the match is `AWAITING_RESULT` or `AWAITING_RESUBMISSION`, `now()` is before `resultWindowClosesAt`, and the caller has not been on the roster of a match that kicked off after `resultWindowOpenedAt`.
+- `playerStats` may only name players on the match's roster.
+
+### 11.14 tRPC Router Shape `[EXTENSION]`
 
 ```typescript
 // apps/api/src/trpc/app.router.ts
 export const appRouter = router({
   auth: authRouter, // me, updateProfile
-  players: playersRouter, // list, byId, update, endorse, analytics
+  players: playersRouter, // list, byId, update, endorse, endorsements, lockPosition, analytics, matchLog, pin, unpin
   venues: venuesRouter, // list, byId, create, update, remove, analytics
-  slots: slotsRouter, // listByVenue, generate, updateInline
-  bookings: bookingsRouter, // list, byId, claim, checkout, cancel
-  teams: teamsRouter, // list, byId, create, request, respond
+  schedule: scheduleRouter, // get, preview, save, addClosure, removeClosure, priceRules, addPriceRule, removePriceRule
+  slots: slotsRouter, // listByVenue, byId, createOneOff, updateInline, bulkUpdate, remove
+  bookings: bookingsRouter, // list, byId, claim, detectGateway, checkout, cancel
+  teams: teamsRouter, // list, byId, update, setViceCaptains, request, respond, withdraw
+  matches: matchesRouter, // byId, submitResult, vote
   reviews: reviewsRouter,
   notifications: notificationsRouter,
-  admin: adminRouter,
+  clubs: clubsRouter, // list, byId, create, update, disband, members, setRole, kick, invites, invite, respond, searchPlayers
+  chat: chatRouter, // global, postGlobal, club, postClub, dmThreads, dmHistory, sendDm, markRead, deleteMessage
+  admin: adminRouter, // alerts, users, metrics, ratingSettings, positionWeights, traits, moderateComment, removeEndorsement
 });
 
 export type AppRouter = typeof appRouter; // ◄── the only thing apps/web imports
@@ -1968,9 +2569,9 @@ That trace crossing a language boundary is the artifact worth screenshotting.
 
 | Level           | Tool                  | Target                                                                                                 |
 | --------------- | --------------------- | ------------------------------------------------------------------------------------------------------ |
-| **Unit**        | Jest                  | Booking state machine, refund gate, slot generation math, time-type classification, difficulty tiering |
+| **Unit**        | Jest                  | Booking state machine, refund gate, slot generation math (overnight windows, uneven division), time-type classification, difficulty tiering, result windows and the 60% vote rule, the rating average and position weights, the above-95 rule, special-price precedence |
 | **Integration** | Jest + Testcontainers | Real Postgres + Redis. Auth flows, RBAC, soft delete, transactions                                     |
-| **Concurrency** | Jest + Testcontainers | **50 parallel booking requests at one slot → assert exactly one succeeds and 49 receive 409**          |
+| **Concurrency** | Jest + Testcontainers | **50 parallel booking requests at one slot → assert exactly one succeeds and 49 receive 409**; two captains accepting the same player for the same day → exactly one membership |
 | **Contract**    | Zod                   | Every fixture parsed by the shared schema, catching drift                                              |
 | **E2E**         | Playwright            | Register → verify → explore → book → pay (sandbox) → cancel → refund                                   |
 
@@ -1978,10 +2579,7 @@ The concurrency test is the single most valuable test in the suite. It is the ex
 
 ---
 
-## 14. Deployment & Submission
-
-> [!WARNING]
-> **SCIC/COURSE-DRIVEN — REVIEW FOR REMOVAL:** The submission checklist and SCIC phase/submission line discipline in this section are primarily grading/deployment-deliverable constraints.
+## 20. Desployment & Launch
 
 | Artifact         | Target                                           |
 | ---------------- | ------------------------------------------------ |
@@ -1997,7 +2595,7 @@ The concurrency test is the single most valuable test in the suite. It is the ex
 
 _IPv6 caveat:_ Supabase direct connections are IPv6-only unless the IPv4 add-on is enabled. If the API host has IPv4-only egress, point `DIRECT_URL` at the session-mode pooler. Confirm exact connection strings from the Supabase dashboard rather than assembling them from memory — the formats have changed between releases.
 
-**Submission checklist `[REQUIRED]`:**
+**Launch checklist `[REQUIRED]`:**
 
 - [ ] Live frontend URL
 - [ ] Live backend API URL with `/healthz` returning 200
@@ -2012,22 +2610,22 @@ _IPv6 caveat:_ Supabase direct connections are IPv6-only unless the IPv4 add-on 
 
 ## 15. Build Order
 
-> [!WARNING]
-> **SCIC/COURSE-DRIVEN — REVIEW FOR REMOVAL:** The SCIC-13 phase map, submission-line statusing, and grade/interview framing below are assignment-scope planning constraints.
-
-Full phase definitions and the skill-acquisition map are in **SCIC-13 §11**. Summary:
+Summary:
 
 | Phase                 | Contents                                                                                                                                                                                                                                      | Status                |
 | --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------- |
 | **0 — Foundation**    | Monorepo, `packages/db` + `packages/contracts`, NestJS bootstrap, envelope + filter + pipe, Postgres + Redis, seed                                                                                                                            | Prerequisite          |
-| **1 — Core**          | 10 modules with CRUD + soft delete, JWT auth + guards, REST + tRPC, React Query wiring, SSLCommerz + Stripe dual-gateway, atomic claim + partial index, Clubs (social layer), Chat polling (Global + Club + DMs), Swagger + Postman, deployed | **◄ SUBMISSION LINE** |
-| **2 — Skill payload** | Redis caching, BullMQ + Bull Board (incl. club invite expiry job), outbox + idempotency, outbound webhooks, Google OAuth, RTK tactical planner                                                                                                | Upside                |
+| **1 — Core**          | 10 modules with CRUD + soft delete, JWT auth + guards, REST + tRPC, React Query wiring, SSLCommerz + Stripe dual-gateway, atomic claim + partial index, weekly schedule + rolling slot calendar, match log + result voting, endorsements + rating engine, Clubs (social layer), Chat polling (Global + Club + DMs), Swagger + Postman, deployed | **◄ LAUNCH LINE** |
+| **2 — Skill payload** | Redis caching, BullMQ + Bull Board (incl. club invite expiry job), outbox + idempotency, outbound webhooks, Google OAuth, RTK tactical planner, VS matches (home/away)                                                                                                | Upside                |
 | **3 — Senior signal** | Go realtime gateway, Redis Streams, gRPC, WebSocket chat (replaces polling), OpenTelemetry → Grafana, Testcontainers + concurrency test, Playwright                                                                                          | Upside                |
 
-**The discipline: do not start Phase 2 until Phase 1 is deployed and submitted.** A finished Phase 1 with a working URL is worth more than a half-built Phase 3 in every conversation that matters — an interview, a grade, or a recruiter screen.
+**The discipline: do not start Phase 2 until Phase 1 is deployed and launched.** A finished Phase 1 with a working URL is worth more than a half-built Phase 3 — real users can use it.
 
 **Phase 1 discipline for the new features:**
 
 - **Clubs** require no deferred infrastructure. Club creation, invite flow, and member management are plain Postgres + NestJS CRUD. Invite expiry in Phase 1 uses `@nestjs/schedule` `@Interval(3600000)` (hourly sweep) to mark `ClubInvite` rows `EXPIRED` where `status = PENDING AND expiresAt < NOW()`. No BullMQ needed until Phase 2.
 - **Chat** in Phase 1 is polling-only. `refetchInterval: 5000` via React Query on the active tab. The 200-message rolling buffer, the DM room creation logic, and the permission matrix are all fully functional at launch — only the push delivery mechanism is deferred to Phase 3, where the existing `apps/realtime` Go gateway gains `room:global`, `room:club:{clubId}`, and `user:{id}` subscription topics.
 - **Stripe** requires two environment variables (`STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`) and the MaxMind GeoLite2 `.mmdb` file (committed as a binary asset under `apps/api/assets/`; the free GeoLite2-Country edition is sufficient for BD vs. non-BD routing). No additional paid services beyond a free Stripe test account are needed to complete Phase 1.
+- **Slot calendar** needs no queue in Phase 1. The rolling generator is a daily `@nestjs/schedule` cron, and each run inserts about one day of slots per venue, so it never needs batching or progress reporting.
+- **Match log** in Phase 1 runs on one `@nestjs/schedule` sweep every 5 minutes — completing finished bookings, closing vote windows, and closing expired submission windows. Vote emails go through the existing Resend integration. Phase 2 swaps the sweep for delayed BullMQ jobs (Epic 5).
+- **Ratings** recalculate in the same request when an endorsement is added or removed. A daily `@nestjs/schedule` sweep drops endorsements that pass the 2-year mark, and an admin settings change runs a one-off recalculation of every player.
