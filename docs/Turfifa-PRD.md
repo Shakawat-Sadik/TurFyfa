@@ -146,7 +146,7 @@ The second half is what separates it from a generic booking app. Anyone can list
 - **Fair matchmaking** — reliability enforced through short-notice drop-out penalties and automatic admin escalation.
 - **Verified match records** — captains report results, teammates vote to accept them, and only accepted results move player stats. Unverified results add only as +1 to "Played for fun", visible but do not affect the ratings.
 - **Dynamic inventory yield** — managers set a weekly schedule once, the slot calendar fills itself, and prices, promos, and closures are edited inline.
-- **Data-driven dashboards** — Recharts visualisations for booking habits, seasonal spend, revenue curves, and match performance.  Managers can see which hours are dead, which slots are selling, and which promos are working. Also, they can export their booking history to a CSV for offline accounting. Flexibility with optional webhooks to get notification in their own systems of bookings, cancellations, and refunds.
+- **Data-driven dashboards** — Recharts visualisations for booking habits, seasonal spend, revenue curves, and match performance. Managers can see which hours are dead, which slots are selling, and which promos are working. Also, they can export their booking history to a CSV for offline accounting. Flexibility with optional webhooks to get notification in their own systems of bookings, cancellations, and refunds.
 - **End-to-end type safety** — one schema definition, verified by the compiler from Postgres column to React prop.
 - **Operational visibility** `[EXTENSION]` — the system explains itself under load through traces, metrics, and a queue dashboard.
 
@@ -201,8 +201,8 @@ The second half is what separates it from a generic booking app. Anyone can list
   **Superstar** sits above Legend and is reachable only through endorsements, since self-assigned attributes cap at 95 (Epic 1). It has one rank per point — **Gold** (96), **Gold II** (97), **Titan** (98), **Titan II** (99), **Champion** (100) — shown together with the tier, e.g. "Superstar Gold II".
 
 - **Booking vs. joining — two separate records.** The player who pays for a slot is the **booker**; their `BookingContract` is the purchase, and only one can be active per slot (§6.2). Everyone else joins through the booking's `Team`. A player's commitment to a match is their accepted `TeamMembership` — members pay nothing on the platform, and cost-splitting is out of scope.
-If a booker cancels, the team dissolves and all members are notified.
-If a member withdraws, the captain is notified and the member will be subject to the withdrawal cooldown (§2.3).
+  If a booker cancels, the team dissolves and all members are notified.
+  If a member withdraws, the captain is notified and the member will be subject to the withdrawal cooldown (§2.3).
 
 - **Team / squad formation** — every confirmed booking creates exactly one `Team`, with the booker as **captain**, capped at a format-derived roster size (12 for 6v6 including subs). A solo booking still gets a team (a roster of one), so the roster, captain, and match log (Epic 9) always exist. The captain switches on **recruiting** to list the team on the Difficulty Ladder; players send a join request, and the captain or a vice-captain accepts or declines from the **Offers & Requests Matrix**. Captains can also directly offer a place to a specific player, bypassing the open queue. Accepted members feed the navbar Match hub roster (§9.2) and the match log.
 
@@ -278,21 +278,21 @@ The problem this solves is real, not decorative: at peak hours multiple people b
 
 Turfifa already generates work that has no business happening inside a request/response cycle. BullMQ makes that explicit.
 
-| Job                   | Trigger                      | Why it cannot be inline                                                                           |
-| --------------------- | ---------------------------- | ------------------------------------------------------------------------------------------------- |
-| `slot-hold-expiry`    | delayed 10 min on checkout   | Must fire even if the user closes the tab — otherwise abandoned checkouts strand inventory        |
-| `cooldown-release`    | delayed 6h on cancellation   | Nothing is listening 6 hours later                                                                |
-| `status-auto-idle`    | delayed to window expiry     | Same                                                                                              |
-| `refund-retry`        | on SSLCommerz refund failure | Needs exponential backoff; a dead-letter queue routes exhausted retries to the admin dispute desk |
-| `slot-horizon-extend` | repeating, daily 00:05 Dhaka | Nobody makes a request at midnight, but each venue's rolling calendar still has to advance         |
-| `match-complete`      | delayed to slot end time     | Logs the match and asks for the result even when nobody is online (Epic 9)                        |
-| `match-vote-close`    | delayed 24h / 72h on submit  | Tallies the vote the moment its window closes                                                     |
-| `match-result-expire` | delayed 7 days on window open | Discards the result when nobody with access submitted in time                                    |
+| Job                   | Trigger                       | Why it cannot be inline                                                                                    |
+| --------------------- | ----------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `slot-hold-expiry`    | delayed 10 min on checkout    | Must fire even if the user closes the tab — otherwise abandoned checkouts strand inventory                 |
+| `cooldown-release`    | delayed 6h on cancellation    | Nothing is listening 6 hours later                                                                         |
+| `status-auto-idle`    | delayed to window expiry      | Same                                                                                                       |
+| `refund-retry`        | on SSLCommerz refund failure  | Needs exponential backoff; a dead-letter queue routes exhausted retries to the admin dispute desk          |
+| `slot-horizon-extend` | repeating, daily 00:05 Dhaka  | Nobody makes a request at midnight, but each venue's rolling calendar still has to advance                 |
+| `match-complete`      | delayed to slot end time      | Logs the match and asks for the result even when nobody is online (Epic 9)                                 |
+| `match-vote-close`    | delayed 24h / 72h on submit   | Tallies the vote the moment its window closes                                                              |
+| `match-result-expire` | delayed 7 days on window open | Discards the result when nobody with access submitted in time                                              |
 | `rating-recompute`    | daily, and on settings change | Endorsements age out of the 2-year window with nothing to trigger it; a weight change touches every player |
-| `notification-fanout` | domain event                 | Fanning out to a full roster shouldn't slow the captain's response                                |
-| `match-reminder`      | scheduled T-24h and T-2h     | Scheduled work by definition                                                                      |
-| `outbox-relay`        | repeating, every second      | Publishes committed events to Redis Streams                                                       |
-| `email-dispatch`      | any transactional email      | An SMTP timeout must never fail a registration                                                    |
+| `notification-fanout` | domain event                  | Fanning out to a full roster shouldn't slow the captain's response                                         |
+| `match-reminder`      | scheduled T-24h and T-2h      | Scheduled work by definition                                                                               |
+| `outbox-relay`        | repeating, every second       | Publishes committed events to Redis Streams                                                                |
+| `email-dispatch`      | any transactional email       | An SMTP timeout must never fail a registration                                                             |
 
 **Bull Board** mounts at `/admin/queues`, admin-guarded — job state, retry counts, and failure reasons visible rather than inferred from logs.
 
@@ -317,11 +317,11 @@ Clubs are a **persistent social and identity layer** — a clan-style group that
 - **Maximum roster size: 30 members** (including the owner). Chosen to be large enough for a real community but small enough that membership carries weight.
 - **Three roles:**
 
-  | Role | Permissions |
-  |---|---|
-  | **Owner** | Full control: edit club profile, invite, kick, promote/demote, disband, transfer ownership |
+  | Role                      | Permissions                                                                                         |
+  | ------------------------- | --------------------------------------------------------------------------------------------------- |
+  | **Owner**                 | Full control: edit club profile, invite, kick, promote/demote, disband, transfer ownership          |
   | **Club Admin** (co-admin) | Invite members, kick non-admin members, post messages on behalf of the club in DMs to turf managers |
-  | **Member** | Participate in club chat, visible on the club profile roster |
+  | **Member**                | Participate in club chat, visible on the club profile roster                                        |
 
 - **Transfer & disband:** The owner can transfer ownership to any Club Admin. Disbanding the club soft-deletes the `Club` record and removes all `ClubMembership` rows (hard delete, as they are join records — §10 schema note).
 
@@ -343,15 +343,16 @@ Each club has a public-facing profile page at `/clubs/:id`:
 - **Average overall rating:** derived from the mean of all current members' `overallRating` values. Recomputed on membership change; not stored — computed at query time and cached for 60 seconds.
 - **Privacy setting:** controls discoverability and join mechanics:
 
-  | Setting | Browse | Join |
-  |---|---|---|
-  | Open | Public on `/clubs` | Any player can send a join request |
-  | Invite Only (default) | Public on `/clubs` | Only via invite from owner/admin |
-  | Closed | Hidden from `/clubs` | No new members |
+  | Setting               | Browse               | Join                               |
+  | --------------------- | -------------------- | ---------------------------------- |
+  | Open                  | Public on `/clubs`   | Any player can send a join request |
+  | Invite Only (default) | Public on `/clubs`   | Only via invite from owner/admin   |
+  | Closed                | Hidden from `/clubs` | No new members                     |
 
 #### 7.3 Invite & Join Flow
 
 **Invite path (Invite Only / Open):**
+
 1. Owner or Club Admin opens the invite modal. Searches players by **display name (fuzzy, minimum 3 chars)** or **exact user ID**.
 2. Search results exclude: current club members, players already in another club, players with a pending invite from this club.
 3. Sending an invite creates a `ClubInvite` row and dispatches a `Notification` of type `CLUB_INVITE` to the target player.
@@ -359,6 +360,7 @@ Each club has a public-facing profile page at `/clubs/:id`:
 5. On accept: a `ClubMembership` row is created, the `ClubInvite` is marked `ACCEPTED`, and the new member is added to the club's private chat room.
 
 **Join request path (Open clubs only):**
+
 1. A player viewing a public Open club can click "Request to Join."
 2. Creates a `ClubInvite` row with `direction: REQUESTED`.
 3. Owner and Club Admins see the request in `/clubs/:id/manage` under a "Requests" tab. Accept/Decline works identically to the invite path, from the other side.
@@ -409,12 +411,12 @@ One-on-one messaging, primarily for player/club inquiries to turf managers and m
 
 **Permission matrix:**
 
-| Sender | Can DM |
-|---|---|
-| Player | Any Turf Manager |
-| Club Admin | Any Turf Manager (can send "on behalf of [Club Name]" by toggling a flag at send time, which prepends a club tag to the message display) |
-| Turf Manager | Any Player, any Admin |
-| Admin | Anyone |
+| Sender       | Can DM                                                                                                                                   |
+| ------------ | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| Player       | Any Turf Manager                                                                                                                         |
+| Club Admin   | Any Turf Manager (can send "on behalf of [Club Name]" by toggling a flag at send time, which prepends a club tag to the message display) |
+| Turf Manager | Any Player, any Admin                                                                                                                    |
+| Admin        | Anyone                                                                                                                                   |
 
 - Initiating a DM with a turf manager is surfaced on the venue detail page (`/explore/:id` → "Message Manager" button) and in the club management panel.
 - **No rolling cap on DMs.** History is retained in full and paginated: 20 messages per load, infinite scroll upward.
@@ -424,6 +426,7 @@ One-on-one messaging, primarily for player/club inquiries to turf managers and m
 #### 8.4 "On Behalf Of Club" Flag
 
 When a Club Admin sends a DM to a turf manager with the club flag toggled:
+
 - The message is stored with `onBehalfOfClubId` set to the club's ID.
 - The receiving turf manager sees the message attributed as: **"[DHKF] Shakawat Sadik"** — the club tag rendered in the primary token colour before the sender name.
 - This is a display convention only. The actual `senderId` is always the individual user; the club tag is a label, not a separate actor.
@@ -487,12 +490,12 @@ Access is checked at the moment someone submits, so nothing needs to fire when a
 
 #### Verification flow
 
-| Step | Window | Who acts | Outcome |
-| --- | --- | --- | --- |
-| Submission | 7 days or next kickoff, per person | Captain or a VC | Scoreline, plus each participant's goals, assists, and star-player pick. Participants are emailed and asked to vote. |
-| Vote | 24 hours from submission | Every participant except the submitter | **Accepted** if nobody votes, or if upvotes are at least 60% of the votes cast. Otherwise **disputed**. |
-| Resubmission | 7 days or next kickoff, per person, counted from the dispute notice | Captain or a VC | One resubmission only. Votes reset, and participants are emailed again. |
-| Re-vote | 72 hours from resubmission | Every participant except the resubmitter | **Accepted** on the same rule. Otherwise **discarded**. |
+| Step         | Window                                                              | Who acts                                 | Outcome                                                                                                              |
+| ------------ | ------------------------------------------------------------------- | ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| Submission   | 7 days or next kickoff, per person                                  | Captain or a VC                          | Scoreline, plus each participant's goals, assists, and star-player pick. Participants are emailed and asked to vote. |
+| Vote         | 24 hours from submission                                            | Every participant except the submitter   | **Accepted** if nobody votes, or if upvotes are at least 60% of the votes cast. Otherwise **disputed**.              |
+| Resubmission | 7 days or next kickoff, per person, counted from the dispute notice | Captain or a VC                          | One resubmission only. Votes reset, and participants are emailed again.                                              |
+| Re-vote      | 72 hours from resubmission                                          | Every participant except the resubmitter | **Accepted** on the same rule. Otherwise **discarded**.                                                              |
 
 ```text
   match ends ─► AWAITING_RESULT ───── nobody submits in time ──────────► DISCARDED
@@ -585,7 +588,8 @@ $$97 \times .45 + 92 \times .05 + 90 \times .12 + 82 \times .16 + 100 \times .20
 
 $$\text{New rating} = \frac{A_p \times N_p + E}{N_p + 1}$$
 
-  "Counted" means it comes from an accepted match and has not been removed by an admin. Endorsements older than 2 years drop out of the average, and so does the self-rating once it is 2 years old — unless nothing newer exists, in which case the self-rating stands.
+"Counted" means it comes from an accepted match and has not been removed by an admin. Endorsements older than 2 years drop out of the average, and so does the self-rating once it is 2 years old — unless nothing newer exists, in which case the self-rating stands.
+
 - **Above 95** — an attribute can rise above 95 only when at least **10 different players** have rated it above 95 within the window; until then it is capped at 95. This is the way into the Superstar tier (Epic 2).
 - **Position ratings** — the player's attributes weighted per position (table below), rounded to the nearest whole number. The profile lists the player's positions by rating, best first. The player can **lock** one position as their preferred one; it then stays first whatever the numbers say.
 - **Overall rating** — the rating at the position shown first. Tiers, the Difficulty Ladder, club averages, and match-log difficulty all use this number.
@@ -594,18 +598,18 @@ $$\text{New rating} = \frac{A_p \times N_p + E}{N_p + 1}$$
 
 #### Position weights (defaults)
 
-| Position | ATT | PAS | STA | SPE | TEC | DEF | Sum |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| ST | .45 | .05 | .12 | .16 | .20 | .02 | 1.00 |
-| CF | .35 | .10 | .10 | .16 | .25 | .04 | 1.00 |
-| LW / RW | .25 | .10 | .10 | .30 | .30 | .05 | **1.10 ⚠** |
-| LM / RM | .20 | .30 | .10 | .15 | .20 | .05 |
-| CAM | .25 | .35 | .07 | .05 | .25 | .03 | 1.00 |
-| CM | .12 | .35 | .15 | .05 | .15 | .08 | **0.90 ⚠** |
-| CDM | .05 | .25 | .25 | .05 | .10 | .30 | 1.00 |
-| CB | .02 | .15 | .25 | .02 | .01 | .55 | 1.00 |
-| LB / RB | .05 | .20 | .15 | .20 | .05 | .35 | 1.00 |
-| GK | — | — | — | — | — | — | pending |
+| Position | ATT | PAS | STA | SPE | TEC | DEF | Sum     |
+| -------- | --- | --- | --- | --- | --- | --- | ------- |
+| ST       | .50 | .05 | .10 | .15 | .18 | .02 | 1.00    |
+| CF       | .35 | .12 | .10 | .15 | .25 | .03 | 1.00    |
+| LW / RW  | .27 | .10 | .10 | .25 | .25 | .03 | 1.00    |
+| LM / RM  | .20 | .30 | .10 | .15 | .20 | .05 | 1.00    |
+| CAM      | .25 | .35 | .07 | .05 | .25 | .03 | 1.00    |
+| CM       | .10 | .35 | .20 | .05 | .20 | .10 | 1.00    |
+| CDM      | .05 | .25 | .25 | .05 | .10 | .30 | 1.00    |
+| CB       | .02 | .15 | .25 | .02 | .01 | .55 | 1.00    |
+| LB / RB  | .05 | .20 | .15 | .20 | .05 | .35 | 1.00    |
+| GK       | —   | —   | —   | —   | —   | —   | pending |
 
 Every row must sum to 1.00; otherwise filling all six attributes from the overall would not give the same overall back. **LW/RW and CM must be corrected before launch, and LM/RM need weights.** The GK formula is still open — it will be based on goalkeeping-specific parameters.
 
@@ -616,6 +620,7 @@ The list is seeded with: Finishing, Passing, Playmaking, Long balls, Long shots,
 #### Admin rating settings
 
 From the admin dashboard, an admin can change:
+
 - the position weights (each position must sum to 1.00);
 - the minimum and maximum for each attribute and for the overall (default 40–100);
 - the self-rating cap (95) and the number of players needed to rate above it (10);
@@ -726,7 +731,7 @@ This section is the engineering core of the project. It is worth reading closely
 
 ### 6.1 Payment Flow (SSLCommerz)
 
-1. **Initiate** — checkout creates a `PENDING` transaction and calls SSLCommerz's initiate endpoint, receiving a `GatewayPageURL`. The player is redirected to the hosted payment page (cards, bKash, Nagad, Rocket, Upay, internet banking).
+1. **Initiate** — checkout creates a `PENDING` transaction and calls SSLCommerz's initiate endpoint with `total_amount` as a decimal string in whole Taka (`booking.amount.toFixed(2)`, e.g. ৳500 → `"500.00"`), receiving a `GatewayPageURL`. The player is redirected to the hosted payment page (cards, bKash, Nagad, Rocket, Upay, internet banking).
 2. **Validate server-side** — the browser redirect to the success URL is **never trusted on its own**. Anyone can navigate to a success URL. Confirmation happens only when SSLCommerz's **IPN** reaches the server _and_ the transaction is independently re-validated through the validation API using `val_id`. Only a `VALID`/`VALIDATED` response flips the booking to `PAID`/`CONFIRMED`.
 3. **Persist** — `tran_id` and `bank_tran_id` are stored on the `BookingContract` for later refund calls.
 
@@ -815,7 +820,7 @@ SSLCommerz covers every payment method a Bangladesh-based player needs: local Vi
 
 #### Stripe payment flow
 
-1. **Initiate** — `POST /api/bookings/:id/checkout` with `gateway: STRIPE` in the body. Backend creates a Stripe Payment Intent (`stripe.paymentIntents.create`) with `amount` in BDT smallest unit (paisa), `currency: 'bdt'`, `metadata: { bookingId }`, and `idempotencyKey: bookingId`. Returns `{ clientSecret }` to the frontend.
+1. **Initiate** — `POST /api/bookings/:id/checkout` with `gateway: STRIPE` in the body. Backend creates a Stripe Payment Intent (`stripe.paymentIntents.create`) with `amount = booking.amount * 100` (Stripe takes the smallest currency unit as an integer — BDT is a two-decimal currency, so ৳500 → `50000` paisa), `currency: 'bdt'`, `metadata: { bookingId }`, and `idempotencyKey: bookingId`. Returns `{ clientSecret }` to the frontend.
 2. **Collect & confirm** — Stripe Elements card input collects PAN, expiry, CVC. Frontend calls `stripe.confirmCardPayment(clientSecret)`. No card data ever reaches the server.
 3. **Webhook confirmation** — Stripe delivers `payment_intent.succeeded` to `POST /api/stripe/webhook`. The handler:
    - Verifies the Stripe-Signature header with `stripe.webhooks.constructEvent(rawBody, sig, STRIPE_WEBHOOK_SECRET)`. Rejects any request that fails verification.
@@ -2184,7 +2189,7 @@ model WebhookDelivery {
 - **Global room 200-message hard-delete** — enforced in `ChatService.postGlobal()`: after inserting the new message, a second statement `DELETE FROM chat_messages WHERE "roomId" = $globalRoomId AND id NOT IN (SELECT id FROM chat_messages WHERE "roomId" = $globalRoomId ORDER BY "createdAt" DESC LIMIT 200)` runs in the same transaction. Prisma raw query used because the Prisma DSL cannot express this conditional delete in one round-trip. Same logic applies to club rooms (`ChatService.postClub()`).
 - **Club invite uniqueness** — `@@unique([clubId, inviteeId, direction])` prevents a club from sending a second pending invite to the same player, or a player from submitting a second join request to the same club.
 - **Stripe fields** — `stripePaymentIntentId` is `String?` and only populated for `paymentGateway = STRIPE`. SSLCommerz contracts leave it null. Both fields co-exist on `BookingContract` rather than using a polymorphic table, because the contract model is already the single source of truth for a booking's financial state and a join would add a round-trip on every read.
-- **Currency** — all `amount` and price fields are integer BDT. No floats near money, and no minor unit, because SSLCommerz's local rails settle in whole Taka. `currency` is retained on `BookingContract` for forward-compatibility but is not user-selectable.
+- **Currency** — all `amount` and price fields are integer BDT. No floats near money, and no minor unit in storage. Gateway amounts are converted only at the adapter boundary: SSLCommerz receives a decimal string (`amount.toFixed(2)`, e.g. `"500.00"`) and Stripe receives integer paisa (`amount * 100`, e.g. `50000`). On the way back, webhook/IPN amounts are converted to integer BDT (`Math.round(Number(total_amount))` for SSLCommerz, `amount_received / 100` for Stripe) and compared against `BookingContract.amount` before confirming. Refund amounts follow the same conversion. `currency` is retained on `BookingContract` for forward-compatibility but is not user-selectable.
 - **Timezone** — every timestamp is `timestamptz` stored in UTC. The only `"HH:MM"` fields left are the schedule's opening windows, price bands, and special prices, which are Asia/Dhaka (UTC+6) wall-clock times; the generator turns them into real `startsAt`/`endsAt` instants. `slotDate` and `TeamMembership.matchDate` are Dhaka business days. The 2-hour late-pull-out, 10-minute hold-window, and Epic 9 result-window checks compare stored instants against server UTC `now()`, never client local time — a device with a wrong clock must not be able to dodge a cancellation penalty.
 - **Raw SQL uses quoted camelCase column names.** `@@map` renames tables only; fields keep their Prisma names as column names, so raw SQL writes `"slotId"` and `"createdAt"`, never `slot_id`.
 - **The partial unique indexes are not in this file.** Prisma's DSL cannot express "unique, but only for rows matching a condition", so three ship as hand-written SQL: create the migration with `prisma migrate dev --create-only`, paste these lines into its `migration.sql`, then apply it.
@@ -2198,6 +2203,7 @@ model WebhookDelivery {
   - `booking_active_slot` — a slot sells once. The single most important constraint in the database (§6.2).
   - `one_match_per_day` — catches two captains accepting the same player in the same second (Epic 2). Captains are excluded so a booker can still book more than one slot in a day.
   - `live_slot_start_time` — the daily slot job can run twice without duplicating slots, while a soft-deleted old slot does not block recreating that time after a schedule edit. The generator also skips any new slot that would overlap a held, booked, or hand-edited slot (Epic 3).
+
 - **Soft delete is enforced by a Prisma client extension**, not by remembering `where: { isDeleted: false }` at every call site. `PrismaService` installs a `$extends` query override that injects the filter on soft-deletable models and rewrites `delete` into `update`. Admin restore flows opt out explicitly, which makes every bypass greppable.
 - **Review eligibility** — reviews are for venues only; feedback on players is an `Endorsement` (Epic 10). A player can review a venue while they have a match there in their history (Epic 9, Rate the turf). `@@unique([authorId, venueId])` keeps it to one review per player per venue: editing updates that row, and writing again after deleting restores it rather than creating a second one.
 - **One team per booking** — `Team.bookingContractId` is unique. The team and its `CAPTAIN` membership are created in the same transaction that confirms the booking. A booking's slot never changes, so `Team.slotId`/`fieldId` and `TeamMembership.matchDate` are safe copies.
@@ -2271,11 +2277,11 @@ The browser gets instant field-level validation and the server independently re-
 
 ### 11.1 Two Surfaces, One Service Layer
 
-| Surface                | Path      | Consumers                                                        |
-| ---------------------- | --------- | ---------------------------------------------------------------- |
+| Surface                | Path      | Consumers                                               |
+| ---------------------- | --------- | ------------------------------------------------------- |
 | **REST** `[REQUIRED]`  | `/api/*`  | Server Component reads, SSLCommerz IPN, future partners |
-| **tRPC** `[EXTENSION]` | `/trpc/*` | The Next.js app's own authenticated screens                      |
-| **gRPC** `[EXTENSION]` | internal  | `apps/realtime` → `apps/api`                                     |
+| **tRPC** `[EXTENSION]` | `/trpc/*` | The Next.js app's own authenticated screens             |
+| **gRPC** `[EXTENSION]` | internal  | `apps/realtime` → `apps/api`                            |
 
 All three are **transports**. Each parses input, calls a service method, and returns. Business logic exists exactly once, in `*.service.ts`. This is why there is no duplication to keep in sync — there is nowhere for logic to be duplicated _to_.
 
@@ -2312,20 +2318,20 @@ Status codes: `400` validation · `401` unauthenticated · `403` forbidden / wro
 
 ### 11.5 Players — `/api/players`
 
-| Method | Path                          | Auth                     | Description                                                   |
-| ------ | ----------------------------- | ------------------------ | ------------------------------------------------------------- |
-| GET    | `/`                           | Public                   | List / search — status, position, difficulty tier, paginated  |
-| GET    | `/:id`                        | Public                   | Profile with attributes and endorsement counts                |
-| POST   | `/`                           | requireAuth (self, once) | Create `PlayerProfile` + 6 `PlayerAttribute` rows             |
-| PATCH  | `/:id`                        | requireAuth (self)       | Mutable fields only (positions, height, weight, …); frozen attribute values rejected |
+| Method | Path                          | Auth                     | Description                                                                                                                                                                                                |
+| ------ | ----------------------------- | ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| GET    | `/`                           | Public                   | List / search — status, position, difficulty tier, paginated                                                                                                                                               |
+| GET    | `/:id`                        | Public                   | Profile with attributes and endorsement counts                                                                                                                                                             |
+| POST   | `/`                           | requireAuth (self, once) | Create `PlayerProfile` + 6 `PlayerAttribute` rows                                                                                                                                                          |
+| PATCH  | `/:id`                        | requireAuth (self)       | Mutable fields only (positions, height, weight, …); frozen attribute values rejected                                                                                                                       |
 | POST   | `/:id/endorsements`           | requireAuth              | Endorse (Epic 10) — body: `matchId`, `overall`, six scores, traits, optional `comment`, `isAnonymous`. `422` unless both played that accepted match and the caller has not yet endorsed this player for it |
-| GET    | `/:id/endorsements`           | Public                   | Endorsements with approved comments; anonymous ones without the endorser |
-| PUT    | `/:id/locked-position`        | requireAuth (self)       | Lock a preferred position, or clear the lock with `null`      |
-| GET    | `/:id/analytics`              | Public                   | Radar + match history aggregates                              |
-| GET    | `/:id/match-log`              | Public                   | Match log (Epic 9) — pinned first, then accepted results and Played for fun |
-| PUT    | `/:id/match-log/:entryId/pin` | requireAuth (self)       | Pin an entry — `422` when 5 are already pinned                |
-| DELETE | `/:id/match-log/:entryId/pin` | requireAuth (self)       | Unpin — the entry rejoins the 20-most-recent list             |
-| DELETE | `/:id`                        | self or admin            | Soft delete                                                   |
+| GET    | `/:id/endorsements`           | Public                   | Endorsements with approved comments; anonymous ones without the endorser                                                                                                                                   |
+| PUT    | `/:id/locked-position`        | requireAuth (self)       | Lock a preferred position, or clear the lock with `null`                                                                                                                                                   |
+| GET    | `/:id/analytics`              | Public                   | Radar + match history aggregates                                                                                                                                                                           |
+| GET    | `/:id/match-log`              | Public                   | Match log (Epic 9) — pinned first, then accepted results and Played for fun                                                                                                                                |
+| PUT    | `/:id/match-log/:entryId/pin` | requireAuth (self)       | Pin an entry — `422` when 5 are already pinned                                                                                                                                                             |
+| DELETE | `/:id/match-log/:entryId/pin` | requireAuth (self)       | Unpin — the entry rejoins the 20-most-recent list                                                                                                                                                          |
+| DELETE | `/:id`                        | self or admin            | Soft delete                                                                                                                                                                                                |
 
 ### 11.6 Venues — `/api/venues`
 
@@ -2342,36 +2348,36 @@ Status codes: `400` validation · `401` unauthenticated · `403` forbidden / wro
 
 Routine slots are never created by hand — the rolling generator builds them from the schedule (Epic 3). The only manual create is a one-off slot.
 
-| Method | Path                                    | Auth           | Description                                                                    |
-| ------ | --------------------------------------- | -------------- | ------------------------------------------------------------------------------ |
-| GET    | `/api/venues/:venueId/schedule`         | owner or admin | Opening windows, price bands, slot length, days generated and shown, closures   |
-| POST   | `/api/venues/:venueId/schedule/preview` | owner          | One-week preview of a draft schedule, with bands and unused minutes — writes nothing |
-| PUT    | `/api/venues/:venueId/schedule`         | owner          | Save the schedule, slot length, and days generated and shown; rebuilds future un-edited `AVAILABLE` slots |
-| POST   | `/api/venues/:venueId/closures`         | owner          | Close a date or range; returns any bookings inside it for cancellation (§6.4)  |
-| DELETE | `/api/venues/:venueId/closures/:id`     | owner          | Reopen; slots in the horizon are rebuilt immediately                           |
-| GET    | `/api/venues/:venueId/price-rules`      | owner or admin | Special prices (Epic 3)                                                        |
-| POST   | `/api/venues/:venueId/price-rules`      | owner          | Add a special price — one date, a date range, or always; reprices matching available slots |
-| DELETE | `/api/venues/:venueId/price-rules/:id`  | owner          | Remove it; matching available slots fall back to the next price that applies   |
-| GET    | `/api/venues/:venueId/slots`            | Public         | Availability grid — filter by date range and `timeType`; players see only the days the manager shows |
-| POST   | `/api/venues/:venueId/slots`            | owner          | One-off slot outside the schedule — marked `isOverridden`; `409` if it overlaps |
-| GET    | `/api/slots/:id`                        | Public         | Single slot                                                                    |
-| PATCH  | `/api/slots/:id`                        | owner or admin | Promo / block — sets `isOverridden`; `409` on a held or booked slot. Price changes go through special prices |
+| Method | Path                                    | Auth           | Description                                                                                                     |
+| ------ | --------------------------------------- | -------------- | --------------------------------------------------------------------------------------------------------------- |
+| GET    | `/api/venues/:venueId/schedule`         | owner or admin | Opening windows, price bands, slot length, days generated and shown, closures                                   |
+| POST   | `/api/venues/:venueId/schedule/preview` | owner          | One-week preview of a draft schedule, with bands and unused minutes — writes nothing                            |
+| PUT    | `/api/venues/:venueId/schedule`         | owner          | Save the schedule, slot length, and days generated and shown; rebuilds future un-edited `AVAILABLE` slots       |
+| POST   | `/api/venues/:venueId/closures`         | owner          | Close a date or range; returns any bookings inside it for cancellation (§6.4)                                   |
+| DELETE | `/api/venues/:venueId/closures/:id`     | owner          | Reopen; slots in the horizon are rebuilt immediately                                                            |
+| GET    | `/api/venues/:venueId/price-rules`      | owner or admin | Special prices (Epic 3)                                                                                         |
+| POST   | `/api/venues/:venueId/price-rules`      | owner          | Add a special price — one date, a date range, or always; reprices matching available slots                      |
+| DELETE | `/api/venues/:venueId/price-rules/:id`  | owner          | Remove it; matching available slots fall back to the next price that applies                                    |
+| GET    | `/api/venues/:venueId/slots`            | Public         | Availability grid — filter by date range and `timeType`; players see only the days the manager shows            |
+| POST   | `/api/venues/:venueId/slots`            | owner          | One-off slot outside the schedule — marked `isOverridden`; `409` if it overlaps                                 |
+| GET    | `/api/slots/:id`                        | Public         | Single slot                                                                                                     |
+| PATCH  | `/api/slots/:id`                        | owner or admin | Promo / block — sets `isOverridden`; `409` on a held or booked slot. Price changes go through special prices    |
 | PATCH  | `/api/slots/bulk`                       | owner or admin | The same edit applied to a selected set of slot IDs; held or booked ones are skipped and listed in the response |
-| DELETE | `/api/slots/:id`                        | owner or admin | Soft delete — `409` on a held or booked slot                                   |
+| DELETE | `/api/slots/:id`                        | owner or admin | Soft delete — `409` on a held or booked slot                                                                    |
 
 ### 11.8 Bookings — `/api/bookings`
 
-| Method | Path            | Auth                      | Description                                        |
-| ------ | --------------- | ------------------------- | -------------------------------------------------- |
-| GET    | `/`             | requireAuth               | Caller's bookings, scoped by role                  |
-| GET    | `/export`       | role TURF_MANAGER         | CSV of bookings at the caller's venues for a date range — `text/csv`, outside the envelope (§11.2) |
-| GET    | `/:id`          | booker, venue manager, or admin | Single contract                              |
-| POST   | `/`             | player + verified         | **Atomic slot claim** → `HELD` contract (§6.2)     |
-| POST   | `/:id/detect-gateway` | booker              | Recommend `SSLCOMMERZ` or `STRIPE` (§6.5)          |
-| POST   | `/:id/checkout` | booker                    | Initiate the chosen gateway — SSLCommerz `GatewayPageURL` or Stripe `clientSecret` (§6.5) |
-| POST   | `/ipn`          | Public (server-to-server) | **Idempotent** — validate `val_id`, confirm (§6.3) |
-| PATCH  | `/:id/cancel`   | booker or venue manager   | Refund-gated state machine (§6.4); dissolves the booking's team |
-| DELETE | `/:id`          | admin                     | Soft delete — record cleanup only                  |
+| Method | Path                  | Auth                            | Description                                                                                        |
+| ------ | --------------------- | ------------------------------- | -------------------------------------------------------------------------------------------------- |
+| GET    | `/`                   | requireAuth                     | Caller's bookings, scoped by role                                                                  |
+| GET    | `/export`             | role TURF_MANAGER               | CSV of bookings at the caller's venues for a date range — `text/csv`, outside the envelope (§11.2) |
+| GET    | `/:id`                | booker, venue manager, or admin | Single contract                                                                                    |
+| POST   | `/`                   | player + verified               | **Atomic slot claim** → `HELD` contract (§6.2)                                                     |
+| POST   | `/:id/detect-gateway` | booker                          | Recommend `SSLCOMMERZ` or `STRIPE` (§6.5)                                                          |
+| POST   | `/:id/checkout`       | booker                          | Initiate the chosen gateway — SSLCommerz `GatewayPageURL` or Stripe `clientSecret` (§6.5)          |
+| POST   | `/ipn`                | Public (server-to-server)       | **Idempotent** — validate `val_id`, confirm (§6.3)                                                 |
+| PATCH  | `/:id/cancel`         | booker or venue manager         | Refund-gated state machine (§6.4); dissolves the booking's team                                    |
+| DELETE | `/:id`                | admin                           | Soft delete — record cleanup only                                                                  |
 
 `POST /api/bookings/ipn` is the highest-risk endpoint in the system: unauthenticated by necessity, mutates payment state, and is delivered at least once. It validates independently against SSLCommerz rather than trusting the payload, is keyed for idempotency, and always returns `200` on a duplicate so the gateway stops retrying.
 
@@ -2393,30 +2399,31 @@ Routine slots are never created by hand — the rolling generator builds them fr
 
 ### 11.10 Clubs — `/api/clubs`
 
-| Method | Path | Auth | Description |
-|---|---|---|---|
-| GET | `/` | Public | Browse clubs — search by name/tag, filter by privacy (Open only for public), paginated |
-| GET | `/:id` | Public | Club profile: name, tag, description, member roster, avg. rating |
-| POST | `/` | Player | Create club — 409 if caller already has a `ClubMembership` |
-| PATCH | `/:id` | Owner | Update name, tag, description, privacy — the tag can change once (sets `tagChangedAt`; `422` after that) |
-| DELETE | `/:id` | Owner | Disband — soft-deletes `Club`, hard-deletes all `ClubMembership` and `ClubInvite` rows |
-| GET | `/:id/members` | Member | Roster with roles and join dates |
-| PATCH | `/:id/members/:userId/role` | Owner | Promote/demote between ADMIN and MEMBER; cannot demote self |
-| DELETE | `/:id/members/:userId` | Owner or Admin (co-admin) | Kick member — hard-deletes `ClubMembership` and removes from club chat room |
-| GET | `/:id/invites` | Owner or Club Admin | List pending outbound invites and inbound join requests |
-| POST | `/:id/invites` | Owner or Club Admin | Send invite — body: `{ inviteeId }` — or create join request if caller is a non-member and club is Open |
-| PATCH | `/:id/invites/:inviteId` | Invitee (for INVITED) or Owner/Admin (for REQUESTED) | Accept or decline |
-| GET | `/search/players` | Owner or Club Admin | Search players by display name or exact ID for invite targeting — excludes existing members and players already in a club |
+| Method | Path                        | Auth                                                 | Description                                                                                                               |
+| ------ | --------------------------- | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| GET    | `/`                         | Public                                               | Browse clubs — search by name/tag, filter by privacy (Open only for public), paginated                                    |
+| GET    | `/:id`                      | Public                                               | Club profile: name, tag, description, member roster, avg. rating                                                          |
+| POST   | `/`                         | Player                                               | Create club — 409 if caller already has a `ClubMembership`                                                                |
+| PATCH  | `/:id`                      | Owner                                                | Update name, tag, description, privacy — the tag can change once (sets `tagChangedAt`; `422` after that)                  |
+| DELETE | `/:id`                      | Owner                                                | Disband — soft-deletes `Club`, hard-deletes all `ClubMembership` and `ClubInvite` rows                                    |
+| GET    | `/:id/members`              | Member                                               | Roster with roles and join dates                                                                                          |
+| PATCH  | `/:id/members/:userId/role` | Owner                                                | Promote/demote between ADMIN and MEMBER; cannot demote self                                                               |
+| DELETE | `/:id/members/:userId`      | Owner or Admin (co-admin)                            | Kick member — hard-deletes `ClubMembership` and removes from club chat room                                               |
+| GET    | `/:id/invites`              | Owner or Club Admin                                  | List pending outbound invites and inbound join requests                                                                   |
+| POST   | `/:id/invites`              | Owner or Club Admin                                  | Send invite — body: `{ inviteeId }` — or create join request if caller is a non-member and club is Open                   |
+| PATCH  | `/:id/invites/:inviteId`    | Invitee (for INVITED) or Owner/Admin (for REQUESTED) | Accept or decline                                                                                                         |
+| GET    | `/search/players`           | Owner or Club Admin                                  | Search players by display name or exact ID for invite targeting — excludes existing members and players already in a club |
 
 **Guard notes:**
+
 - `POST /api/clubs` checks `ClubMembership` uniqueness before inserting; returns `409 You are already a member of a club` if the caller has a row.
 - Invite send checks that the target player has no existing `ClubMembership` and no pending invite from this club in the same direction; returns `409` otherwise.
 
 ### 11.11 Stripe Webhooks — `/api/stripe/webhook`
 
-| Method | Path | Auth | Description |
-|---|---|---|---|
-| POST | `/api/stripe/webhook` | Public (Stripe server→server) | Receives `payment_intent.succeeded`, `payment_intent.payment_failed`, `charge.refunded` — signature-verified, idempotent |
+| Method | Path                  | Auth                          | Description                                                                                                              |
+| ------ | --------------------- | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| POST   | `/api/stripe/webhook` | Public (Stripe server→server) | Receives `payment_intent.succeeded`, `payment_intent.payment_failed`, `charge.refunded` — signature-verified, idempotent |
 
 `POST /api/stripe/webhook` is structured identically to `POST /api/bookings/ipn`: public by necessity, mutates payment state, at-least-once delivery. It validates the Stripe-Signature header before reading the body, inserts into `idempotency_keys`, and always returns `200` on a duplicate.
 
@@ -2424,40 +2431,41 @@ Routine slots are never created by hand — the rolling generator builds them fr
 
 **Global room:**
 
-| Method | Path | Auth | Description |
-|---|---|---|---|
-| GET | `/global` | requireAuth | Latest 200 messages, newest-last. No pagination (rolling buffer) |
-| POST | `/global` | Player or Admin | Post message — 403 for Turf Manager |
-| DELETE | `/global/:messageId` | Admin | Soft-delete: sets `isDeleted` true, clears `content`, stores tombstone |
+| Method | Path                 | Auth            | Description                                                            |
+| ------ | -------------------- | --------------- | ---------------------------------------------------------------------- |
+| GET    | `/global`            | requireAuth     | Latest 200 messages, newest-last. No pagination (rolling buffer)       |
+| POST   | `/global`            | Player or Admin | Post message — 403 for Turf Manager                                    |
+| DELETE | `/global/:messageId` | Admin           | Soft-delete: sets `isDeleted` true, clears `content`, stores tombstone |
 
 **Club rooms:**
 
-| Method | Path | Auth | Description |
-|---|---|---|---|
-| GET | `/clubs/:clubId` | Club member | Latest 200 messages for this club room |
-| POST | `/clubs/:clubId` | Club member | Post message — body: `{ content, onBehalfOfClubId? }` |
-| DELETE | `/clubs/:clubId/:messageId` | Club Owner, Club Admin, or Global Admin | Soft-delete with tombstone |
+| Method | Path                        | Auth                                    | Description                                           |
+| ------ | --------------------------- | --------------------------------------- | ----------------------------------------------------- |
+| GET    | `/clubs/:clubId`            | Club member                             | Latest 200 messages for this club room                |
+| POST   | `/clubs/:clubId`            | Club member                             | Post message — body: `{ content, onBehalfOfClubId? }` |
+| DELETE | `/clubs/:clubId/:messageId` | Club Owner, Club Admin, or Global Admin | Soft-delete with tombstone                            |
 
 **Direct messages:**
 
-| Method | Path | Auth | Description |
-|---|---|---|---|
-| GET | `/dm` | requireAuth | List DM threads for caller — ordered by most recent message, includes unread count per thread |
-| GET | `/dm/:userId` | requireAuth | Full message history with a specific user — paginated 20/load, cursor-based |
-| POST | `/dm/:userId` | requireAuth (permission matrix §8.3) | Send DM — creates room on first message; 403 if permission matrix forbids this direction |
-| PATCH | `/dm/:userId/read` | requireAuth | Mark all messages in this thread as read; clears the unread badge for this thread |
+| Method | Path               | Auth                                 | Description                                                                                   |
+| ------ | ------------------ | ------------------------------------ | --------------------------------------------------------------------------------------------- |
+| GET    | `/dm`              | requireAuth                          | List DM threads for caller — ordered by most recent message, includes unread count per thread |
+| GET    | `/dm/:userId`      | requireAuth                          | Full message history with a specific user — paginated 20/load, cursor-based                   |
+| POST   | `/dm/:userId`      | requireAuth (permission matrix §8.3) | Send DM — creates room on first message; 403 if permission matrix forbids this direction      |
+| PATCH  | `/dm/:userId/read` | requireAuth                          | Mark all messages in this thread as read; clears the unread badge for this thread             |
 
 **Rate limiting:** global room posts at 1/2 s per user; DM sends at 10/min per sender — both Redis-keyed via `@nestjs/throttler`.
 
 ### 11.13 Matches — `/api/matches`
 
-| Method | Path | Auth | Description |
-|---|---|---|---|
-| GET | `/:id` | participant or admin | Match card data, result status, the submission being voted on, and the caller's vote |
-| POST | `/:id/result` | captain or VC with access (Epic 9) | Submit or resubmit — body: `{ homeScore, awayScore, playerStats[] }`. `422` when the caller's window has closed or the one resubmission is used |
-| PUT | `/:id/result/vote` | participant other than the submitter | Body: `{ value: 'UP' \| 'DOWN' }` — upserts the caller's vote while the window is open |
+| Method | Path               | Auth                                 | Description                                                                                                                                     |
+| ------ | ------------------ | ------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| GET    | `/:id`             | participant or admin                 | Match card data, result status, the submission being voted on, and the caller's vote                                                            |
+| POST   | `/:id/result`      | captain or VC with access (Epic 9)   | Submit or resubmit — body: `{ homeScore, awayScore, playerStats[] }`. `422` when the caller's window has closed or the one resubmission is used |
+| PUT    | `/:id/result/vote` | participant other than the submitter | Body: `{ value: 'UP' \| 'DOWN' }` — upserts the caller's vote while the window is open                                                          |
 
 **Guard notes:**
+
 - Submission access is evaluated on the request: the caller is the captain or a VC, the match is `AWAITING_RESULT` or `AWAITING_RESUBMISSION`, `now()` is before `resultWindowClosesAt`, and the caller has not been on the roster of a match that kicked off after `resultWindowOpenedAt`.
 - `playerStats` may only name players on the match's roster.
 
@@ -2567,13 +2575,13 @@ That trace crossing a language boundary is the artifact worth screenshotting.
 
 ### 13.3 Testing Strategy
 
-| Level           | Tool                  | Target                                                                                                 |
-| --------------- | --------------------- | ------------------------------------------------------------------------------------------------------ |
+| Level           | Tool                  | Target                                                                                                                                                                                                                                                                  |
+| --------------- | --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Unit**        | Jest                  | Booking state machine, refund gate, slot generation math (overnight windows, uneven division), time-type classification, difficulty tiering, result windows and the 60% vote rule, the rating average and position weights, the above-95 rule, special-price precedence |
-| **Integration** | Jest + Testcontainers | Real Postgres + Redis. Auth flows, RBAC, soft delete, transactions                                     |
-| **Concurrency** | Jest + Testcontainers | **50 parallel booking requests at one slot → assert exactly one succeeds and 49 receive 409**; two captains accepting the same player for the same day → exactly one membership |
-| **Contract**    | Zod                   | Every fixture parsed by the shared schema, catching drift                                              |
-| **E2E**         | Playwright            | Register → verify → explore → book → pay (sandbox) → cancel → refund                                   |
+| **Integration** | Jest + Testcontainers | Real Postgres + Redis. Auth flows, RBAC, soft delete, transactions                                                                                                                                                                                                      |
+| **Concurrency** | Jest + Testcontainers | **50 parallel booking requests at one slot → assert exactly one succeeds and 49 receive 409**; two captains accepting the same player for the same day → exactly one membership                                                                                         |
+| **Contract**    | Zod                   | Every fixture parsed by the shared schema, catching drift                                                                                                                                                                                                               |
+| **E2E**         | Playwright            | Register → verify → explore → book → pay (sandbox) → cancel → refund                                                                                                                                                                                                    |
 
 The concurrency test is the single most valuable test in the suite. It is the executable proof that §6.2 works, it fails loudly if someone "simplifies" the atomic claim into a read-then-write, and it is a genuinely interesting thing to be asked about.
 
@@ -2612,12 +2620,12 @@ _IPv6 caveat:_ Supabase direct connections are IPv6-only unless the IPv4 add-on 
 
 Summary:
 
-| Phase                 | Contents                                                                                                                                                                                                                                      | Status                |
-| --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------- |
-| **0 — Foundation**    | Monorepo, `packages/db` + `packages/contracts`, NestJS bootstrap, envelope + filter + pipe, Postgres + Redis, seed                                                                                                                            | Prerequisite          |
+| Phase                 | Contents                                                                                                                                                                                                                                                                                                                                        | Status            |
+| --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------- |
+| **0 — Foundation**    | Monorepo, `packages/db` + `packages/contracts`, NestJS bootstrap, envelope + filter + pipe, Postgres + Redis, seed                                                                                                                                                                                                                              | Prerequisite      |
 | **1 — Core**          | 10 modules with CRUD + soft delete, JWT auth + guards, REST + tRPC, React Query wiring, SSLCommerz + Stripe dual-gateway, atomic claim + partial index, weekly schedule + rolling slot calendar, match log + result voting, endorsements + rating engine, Clubs (social layer), Chat polling (Global + Club + DMs), Swagger + Postman, deployed | **◄ LAUNCH LINE** |
-| **2 — Skill payload** | Redis caching, BullMQ + Bull Board (incl. club invite expiry job), outbox + idempotency, outbound webhooks, Google OAuth, RTK tactical planner, VS matches (home/away)                                                                                                | Upside                |
-| **3 — Senior signal** | Go realtime gateway, Redis Streams, gRPC, WebSocket chat (replaces polling), OpenTelemetry → Grafana, Testcontainers + concurrency test, Playwright                                                                                          | Upside                |
+| **2 — Skill payload** | Redis caching, BullMQ + Bull Board (incl. club invite expiry job), outbox + idempotency, outbound webhooks, Google OAuth, RTK tactical planner, VS matches (home/away)                                                                                                                                                                          | Upside            |
+| **3 — Senior signal** | Go realtime gateway, Redis Streams, gRPC, WebSocket chat (replaces polling), OpenTelemetry → Grafana, Testcontainers + concurrency test, Playwright                                                                                                                                                                                             | Upside            |
 
 **The discipline: do not start Phase 2 until Phase 1 is deployed and launched.** A finished Phase 1 with a working URL is worth more than a half-built Phase 3 — real users can use it.
 
