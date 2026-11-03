@@ -25,7 +25,7 @@ Turfifa is a Turf football management platform with three properties that shape 
 
 1. **Inventory is exclusive.** A time slot sells exactly once. Two people clicking "book" in the same second is not an edge case — it is the peak-hour normal case. This makes concurrency control the spine of the system, not a footnote.
 2. **Money moves through third parties.** SSLCommerz and Stripe (for international cards) confirm payment asynchronously by webhook. The system must be correct when that webhook arrives twice, arrives late, or never arrives at all.
-3. **State is shared and time-sensitive.** A slot going from available to held is information other viewers need _now_, not on their next refresh. On checkout, an atomic claim places the slot in `HELD` for 10 minutes, tied to the pending transaction; if payment validation never arrives, the expiry job returns it to `AVAILABLE`. As the 10 minutes payment window closes, The payment won't be accepted.
+3. **State is shared and time-sensitive.** A slot going from available to held is information other viewers need _now_, not on their next refresh. An atomic claim places the slot in `HELD` for 15 minutes, locked to the booker's pending transaction, and those 15 minutes are the whole payment window. If validation of a full or deposit payment (§6.6) has not arrived when the window closes, the payment is no longer accepted and the expiry job returns the slot to `AVAILABLE`.
 
 Those three facts justify the queue, the outbox, and the realtime plane respectively. Every architectural choice below traces back to one of them — nothing is here because it looked impressive on a diagram.
 
@@ -33,17 +33,17 @@ Those three facts justify the queue, the outbox, and the realtime plane respecti
 
 **Turborepo + pnpm workspaces**, replacing the earlier two-repository plan.
 
-The reason is concrete: tRPC delivers end-to-end type safety by having the frontend import the backend's `AppRouter` **type**. Across two repositories that means publishing a versioned npm package on every backend change — a publish-install-rebuild cycle on every field rename, in solo development. In one repository it is an import statement, and a renamed Prisma field surfaces as a red squiggle in a React component before the dev server even restarts.
+The reason is concrete: tRPC delivers end-to-end type safety by having the frontend import the backend's `AppRouter` **type**. Across two repositories that means publishing a versioned npm package on every backend change — a publish-install-rebuild cycle on every field rename, in solo development. In one repository it is an import statement, and a renamed Drizzle column surfaces as a red squiggle in a React component before the dev server even restarts.
 
 ```text
 turfifa/
 ├── apps/
 │   ├── web/         Next.js 16 · React 19 · Tailwind 4 · shadcn/ui
-│   ├── api/         NestJS 11 · the control plane
+│   ├── api/         NestJS 12 · Express 5 · the control plane
 │   ├── worker/      NestJS standalone · BullMQ processors      [EXTENSION]
 │   └── realtime/    Go 1.23 + Fiber · the data plane           [EXTENSION]
 ├── packages/
-│   ├── db/          Prisma schema, migrations, seed
+│   ├── db/          Drizzle schema, migrations, seed
 │   ├── contracts/   Zod schemas + domain event payloads
 │   ├── proto/       gRPC .proto + generated TS/Go stubs        [EXTENSION]
 │   └── config/      shared eslint · tsconfig · prettier
@@ -66,14 +66,60 @@ A single repository holds both frontend and backend, so one clone gives a contri
 
 ### 1.4 Backend — `apps/api` (NestJS)
 
-- **Runtime:** NestJS 11 on Node.js 22 with the Fastify adapter, TypeScript strict.
-- **Database:** PostgreSQL 16 on **Supabase**, used strictly as a Postgres host — not its Auth, not its Storage, not its auto-generated REST API. Auth is hand-rolled JWT, media is Cloudinary, all access is via Prisma. Supabase's own `auth`/`storage` schemas are untouched; Prisma manages only `public`.
-- **ORM:** Prisma 6, owned by `packages/db`. Dual connection URLs — pooler for queries, direct for migrations.
+- **Runtime:** NestJS 12 on Node.js 24 LTS with the Express adapter (`@nestjs/platform-express`, Express 5), TypeScript 6 strict.
+- **Why Express, not Fastify:** the booking path is bound by Postgres round-trips and gateway calls (§13.1), not by framework overhead, so Fastify's throughput advantage would not show up here. Express is Nest's default platform: Express middleware mounts unchanged with `app.use()` — which is how tRPC and Bull Board attach — and Supertest drives it with no adapter setup.
+- **Module format:** Nest 12 ships its packages as ESM only, and `apps/api` and `apps/worker` are ESM projects too (`"type": "module"`, `"module": "nodenext"`) — the layout `nest new` scaffolds when ESM is chosen, and the one it pairs with Vitest. That gives the whole monorepo one test runner (§14). Two rules follow from ESM. Relative imports carry the compiled file's `.js` extension. And the module graph stays acyclic: under ESM a class used before its module has finished loading throws a `ReferenceError` instead of arriving as `undefined`, so a circular import that CommonJS tolerated fails at startup. TypeScript is pinned to `^6`, the line Nest 12's CLI and schematics are built on.
+- **Database:** PostgreSQL 16 on **Supabase**, used strictly as a Postgres host — not its Auth, not its Storage, not its auto-generated REST API. Auth is hand-rolled JWT, media is Cloudinary, all access is via Drizzle. Supabase's own `auth`/`storage` schemas are untouched; `drizzle-kit` manages only `public` (`schemaFilter`).
+- **ORM:** Drizzle ORM (`drizzle-orm` 0.45 + `drizzle-kit` 0.31) over `node-postgres`, owned by `packages/db`. The schema is TypeScript, so there is no codegen step. Stay on the 0.x line until 1.0 leaves beta — 1.0 replaces `relations()` with `defineRelations()`. Dual connection URLs — pooler for queries, direct for migrations.
 - **Cache, queues, pub/sub:** Redis (Upstash or Railway). One dependency, three jobs: cache store, BullMQ backing store, and the Redis Streams bus feeding `apps/realtime`.
 - **Auth:** `@nestjs/jwt` + bcrypt, refresh-token rotation with reuse detection.
 - **API surfaces:** REST at `/api/*` (public, webhook-facing) and tRPC at `/trpc/*` (the app's own authenticated screens). Both are thin transports over one service layer.
 - **Payments:** dual-gateway — SSLCommerz (server-validated IPN + refund API, domestic methods) and Stripe (`stripe-node` SDK, Payment Intents, Refunds API, webhook signature verification, international cards). Both gateways share one refund-gated state machine (§6.4); the gateway field on the contract is the only branch point.
 - **Media:** Cloudinary signed uploads; the API secret never reaches the browser.
+
+#### HTTP layer
+
+Most of what depends on Express is decided in the bootstrap:
+
+```ts
+// apps/api/src/main.ts
+
+import { StandardSchemaValidationPipe } from "@nestjs/common";
+import { NestFactory } from "@nestjs/core";
+import type { NestExpressApplication } from "@nestjs/platform-express";
+import { createExpressMiddleware } from "@trpc/server/adapters/express";
+import { AppModule } from "./app.module";
+import { toFieldErrors } from "./common/validation";
+import { appRouter } from "./trpc/app.router";
+import { createContext } from "./trpc/context";
+
+async function bootstrap() {
+  const app = await NestFactory.create<NestExpressApplication>(AppModule, {
+    rawBody: true, // keep the exact bytes Stripe signed (§6.5)
+    routeResolutionStrategy: "specificity", // literal paths register before /:id
+    return503OnClosing: true, // while shutting down: new requests get 503, in-flight ones finish
+  });
+
+  app.set("trust proxy", 1); // proxy hops in front of the app, so req.ip is the client
+  // CORS must be registered before /trpc, which is mounted outside Nest's router (§11.14)
+  app.enableCors({ origin: process.env.WEB_ORIGIN, credentials: true });
+  app.use("/trpc", createExpressMiddleware({ router: appRouter, createContext }));
+  app.setGlobalPrefix("api", { exclude: ["healthz", "readyz"] });
+  app.useGlobalPipes(new StandardSchemaValidationPipe({ exceptionFactory: toFieldErrors }));
+  app.enableShutdownHooks(); // SIGTERM → app.close() → drain
+
+  await app.listen(process.env.PORT ?? 3000); // Express binds every interface by default
+}
+
+void bootstrap();
+```
+
+- **Route order.** Express tries routes in the order they were registered, and Nest registers them in declaration order by default. A `@Get(":id")` declared before `@Get("export")` would capture `GET /api/bookings/export`, and `PATCH /api/slots/bulk` would reach the single-slot handler. `routeResolutionStrategy: "specificity"` registers literal segments ahead of parameters, so declaration order stops mattering — the guarantee Fastify's router gave for free.
+- **Body parsing.** Nest registers Express's `json` and `urlencoded` parsers. SSLCommerz posts its IPN form-encoded, so every IPN value arrives as a string — hence the `Number()` conversion in §10.1. Stripe's signature check needs the exact bytes Stripe signed, but by the time the handler runs the JSON parser has consumed the stream into `req.body`, and re-serialising that does not reproduce them; `rawBody: true` keeps a copy, read in the handler with `@RawBody()`.
+- **Client IP.** The IP-keyed throttle on public forms (§5.5) and the GeoLite2 gateway detection (§6.5) both read `req.ip`. Behind Railway's or Render's proxy that is the proxy's address unless Express trusts it. `trust proxy` must equal the number of proxies in front of the app — confirm it for the host, because a value that is too high lets a client spoof `X-Forwarded-For`.
+- **Refresh cookie.** Nest 12 reads and writes cookies itself, so there is no `cookie-parser`. `POST /api/auth/refresh` reads the token with `@Cookies()`; login, refresh, and logout set or clear it with `httpAdapter.setCookie()` / `clearCookie()` from `HttpAdapterHost`, on a `@Res({ passthrough: true })` response. Nest's `maxAge` is in **seconds** — `60 * 60 * 24 * 7` for the 7-day token — not the milliseconds Express's own `res.cookie()` takes, and clearing must pass the same `path` and `domain` the cookie was set with.
+- **tRPC.** `/trpc` is mounted with tRPC's Express adapter, outside Nest's router, so Nest's guards, pipes, interceptors, and exception filters never run on it: procedures enforce auth themselves (§11.14), and responses use tRPC's format, not the §11.2 envelope. CORS is enabled explicitly before the mount because Nest's `cors` factory option is applied only at `init()`, which would place it after `/trpc`.
+- **Shutdown.** The host sends `SIGTERM` before it stops an instance. `enableShutdownHooks()` turns that into `app.close()`; the Express adapter then stops accepting connections and lets in-flight requests finish, while `return503OnClosing` answers anything new on a kept-alive connection with `503` — which the payment gateways simply redeliver (§6.3). Leave `forceCloseConnections` off: it destroys open sockets, in-flight requests included. Together with `/readyz` (§1.7), this lets a deploy finish requests rather than cut them off.
 
 ### 1.5 Realtime — `apps/realtime` (Go + Fiber) `[EXTENSION]`
 
@@ -92,10 +138,10 @@ The two services never share a database transaction, and coupling runs one direc
 The property this project is built to demonstrate: **one definition per shape, verified by the compiler at every layer.**
 
 ```text
-  packages/db/prisma/schema.prisma
-        │  prisma generate
+  packages/db/src/schema.ts
+        │  $inferSelect / $inferInsert  (no codegen)
         ▼
-  Prisma model types ── consumed by ──► apps/api service layer
+  Inferred row types ── consumed by ──► apps/api service layer
         │                                      │
         │                                      │  procedures return
         ▼                                      ▼
@@ -103,7 +149,7 @@ The property this project is built to demonstrate: **one definition per shape, v
    Zod schemas                                 │
    (input validation)                          │  import type
         │                                      ▼
-        ├──► ZodValidationPipe    (REST input)  apps/web
+        ├──► @Body({ schema })    (REST input)  apps/web
         ├──► .input()             (tRPC input)  useQuery / useMutation
         └──► zodResolver          (RHF, browser)  fully typed, zero codegen
 ```
@@ -116,7 +162,7 @@ Rename `baseStandardPrice` in the schema and the build breaks in the React compo
 - **Metrics:** Prometheus. RED metrics (rate, errors, duration) on the booking path, plus queue depth, job failure rate, and WebSocket connection count.
 - **Logging:** Pino, structured JSON, with a correlation ID injected by middleware and carried through every layer.
 - **Errors:** Sentry on both frontend and backend.
-- **Health:** `@nestjs/terminus` — `/healthz` (process alive) and `/readyz` (Postgres and Redis reachable), distinguished so a rolling deploy does not route traffic to an instance that cannot serve it.
+- **Health:** `@nestjs/terminus` — `/healthz` (process alive) and `/readyz` (Postgres and Redis reachable), distinguished so a rolling deploy does not route traffic to an instance that cannot serve it. Terminus 12 ships no Drizzle indicator and has removed the old `HealthIndicator` base class, so the Postgres check is a small custom indicator built on `HealthIndicatorService`.
 
 ### 1.8 Hosting
 
@@ -262,6 +308,10 @@ When the division is not exact (07:00–23:00 in 90-minute slots is 10.67), the 
 
 - **Promotional strikethrough engine** — when a promo price is set, the UI renders the base price struck through in `text-muted-foreground` alongside the active `text-primary` discount. Token-driven, so it holds in dark mode.
 
+- **Deposits** — the manager sets the minimum share of the price a player must pay online to book: from 100% (full payment, the default) down to whatever floor they choose. The rest is paid at the venue. Details in §6.6.
+
+- **Booking approval** — auto-approval is on by default, so a paid booking confirms at once. A manager, who turns it off, approves or rejects each paid booking within 9 hours; a rejection or no answer refunds the player in full. Details in §6.7.
+
 - **Booking integrity** — a slot sells exactly once. Concurrency, hold window, and payment mechanics in §6.
 
 ### Epic 4: Live Availability & Presence `[EXTENSION]`
@@ -280,7 +330,8 @@ Turfifa already generates work that has no business happening inside a request/r
 
 | Job                   | Trigger                       | Why it cannot be inline                                                                                    |
 | --------------------- | ----------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| `slot-hold-expiry`    | delayed 10 min on checkout    | Must fire even if the user closes the tab — otherwise abandoned checkouts strand inventory                 |
+| `slot-hold-expiry`    | delayed 15 min on claim       | Must fire even if the user closes the tab — otherwise abandoned checkouts strand inventory                 |
+| `booking-approval-expiry` | delayed 9 h on payment (auto-approval off) | Refunds a paid booking the manager never answered (§6.7)                                   |
 | `cooldown-release`    | delayed 6h on cancellation    | Nothing is listening 6 hours later                                                                         |
 | `status-auto-idle`    | delayed to window expiry      | Same                                                                                                       |
 | `refund-retry`        | on SSLCommerz refund failure  | Needs exponential backoff; a dead-letter queue routes exhausted retries to the admin dispute desk          |
@@ -294,7 +345,7 @@ Turfifa already generates work that has no business happening inside a request/r
 | `outbox-relay`        | repeating, every second       | Publishes committed events to Redis Streams                                                                |
 | `email-dispatch`      | any transactional email       | An SMTP timeout must never fail a registration                                                             |
 
-**Bull Board** mounts at `/admin/queues`, admin-guarded — job state, retry counts, and failure reasons visible rather than inferred from logs.
+**Bull Board** mounts at `/admin/queues`, admin-guarded — job state, retry counts, and failure reasons visible rather than inferred from logs. It is wired in with `@bull-board/nestjs` and the `@bull-board/express` adapter — Express middleware outside Nest's router — so `RolesGuard` never runs on it; the admin check goes in the module's `middleware` option instead.
 
 ### Epic 6: Outbound Webhooks `[EXTENSION]`
 
@@ -572,7 +623,7 @@ Once a match result is accepted (Epic 9), every participant may endorse any othe
 
 1. **Overall rating** — a slider linked to a number box: moving one updates the other. Whole numbers from 40 to 100; anything outside snaps to 40 or 100.
 2. **Six attributes** — Attack, Passing, Stamina, Speed, Technique, Defense, each a slider linked to a number box with the same range. Setting the overall fills all six with that number. The endorser then adjusts them, and the overall is recalculated from the six with the weights of the player's displayed position, rounded to the nearest whole number.
-3. **Strengths and weaknesses** — checkboxes from the trait list; each ticked trait is marked as a strength or a weakness.
+3. **Strengths and weaknesses** — the endorser picks traits from the list into Strengths or Weaknesses. Each pick becomes a removable tag and the trait fades smoothly out of the list, so one endorsement cannot mark a trait both ways; removing the tag puts the trait back.
 4. **Comment** — optional. Visible to the player and the public only after an admin approves it.
 5. **Anonymous or public** — anonymous hides the endorser's name from the player and the public; admins can always see it.
 
@@ -580,7 +631,7 @@ The numbers count as soon as the endorsement is submitted; only the comment wait
 
 Worked example — a striker endorsed with Attack 97, Passing 92, Stamina 90, Speed 82, Technique 100, Defense 60:
 
-$$97 \times .45 + 92 \times .05 + 90 \times .12 + 82 \times .16 + 100 \times .20 + 60 \times .02 = 93.37 \rightarrow 93$$
+$$97 \times .50 + 92 \times .05 + 90 \times .10 + 82 \times .15 + 100 \times .18 + 60 \times .02 = 93.6 \rightarrow 94$$
 
 #### How a player's rating is calculated
 
@@ -593,7 +644,7 @@ $$\text{New rating} = \frac{A_p \times N_p + E}{N_p + 1}$$
 - **Above 95** — an attribute can rise above 95 only when at least **10 different players** have rated it above 95 within the window; until then it is capped at 95. This is the way into the Superstar tier (Epic 2).
 - **Position ratings** — the player's attributes weighted per position (table below), rounded to the nearest whole number. The profile lists the player's positions by rating, best first. The player can **lock** one position as their preferred one; it then stays first whatever the numbers say.
 - **Overall rating** — the rating at the position shown first. Tiers, the Difficulty Ladder, club averages, and match-log difficulty all use this number.
-- **Strengths and weaknesses** — a trait appears on the profile as a strength once **5** counted endorsements tick it as one, and likewise for weaknesses. If both reach 5, the larger count shows.
+- **Strengths and weaknesses** — each trait has a **trait score**: the counted endorsements that tick it as a strength minus those that tick it as a weakness. A trait shows as a strength at a score of **10** or more and as a weakness at **−25** or less; a single score cannot pass both thresholds, so a strength never shows as a weakness. The profile shows at most the **5** highest-scoring strengths and the **5** lowest-scoring weaknesses. A tie for the last place goes to the trait with more ticks on that side — strength ticks for a strength, weakness ticks for a weakness — and then to alphabetical order.
 - **When it recalculates** — on every new or removed endorsement, when an admin changes a setting or weight, and in a daily sweep that drops endorsements past the 2-year mark.
 
 #### Position weights (defaults)
@@ -611,7 +662,7 @@ $$\text{New rating} = \frac{A_p \times N_p + E}{N_p + 1}$$
 | LB / RB  | .05 | .20 | .15 | .20 | .05 | .35 | 1.00    |
 | GK       | —   | —   | —   | —   | —   | —   | pending |
 
-Every row must sum to 1.00; otherwise filling all six attributes from the overall would not give the same overall back. **LW/RW and CM must be corrected before launch, and LM/RM need weights.** The GK formula is still open — it will be based on goalkeeping-specific parameters.
+Every row must sum to 1.00; otherwise filling all six attributes from the overall would not give the same overall back. The GK formula is still open — it will be based on goalkeeping-specific parameters.
 
 #### Traits
 
@@ -624,7 +675,7 @@ From the admin dashboard, an admin can change:
 - the position weights (each position must sum to 1.00);
 - the minimum and maximum for each attribute and for the overall (default 40–100);
 - the self-rating cap (95) and the number of players needed to rate above it (10);
-- the number of endorsements that makes a trait show (5);
+- the trait-score thresholds (strength 10, weakness −25) and how many traits show on each side (5);
 - the averaging window (2 years);
 - the trait list.
 
@@ -693,7 +744,7 @@ Present on every route, with **zero `#` placeholder links**: site map (Home, Exp
 
 ### 5.6 Player Dashboard
 
-1. **My Bookings** — timeline of the latest 20 confirmed reservations with payment status and cancellation windows.
+1. **My Bookings** — timeline of the latest 20 reservations, confirmed or awaiting venue approval (§6.7), with payment status, any balance due at the venue (§6.6), and cancellation windows.
 2. **Offers & Requests Matrix**
    - _Join filter:_ requests sent to Scouters (_Requested_) and invites received (_Offer_). Requests invalidated because the player joined another match that day stay visible, greyed out, with that reason.
    - _Scout filter:_ offers extended to target players (_Offered_) and the applicant queue for hosted matches (_Interested_). VCs see the applicant queue for every team they are VC of.
@@ -704,10 +755,11 @@ Present on every route, with **zero `#` placeholder links**: site map (Home, Exp
 ### 5.7 Turf Manager Dashboard
 
 - **Business analytics grid** — a rolling 12-month high-low line/area chart plotting peak revenue potential against off-peak promotional floors.
-- **Incoming requests queue** — sortable, with modals summarising player details, comments, and payment status.
-- **Confirmed bookings table** — live operational view allowing modification or cancellation up to 1 hour before kickoff. **Cancellation is refund-gated:** a paid booking cannot be cancelled until an SSLCommerz refund clears (§6.4). Until then the slot stays locked and cannot be resold.
+- **Incoming requests queue** — paid bookings awaiting approval when auto-approval is off (§6.7). Sortable, with modals summarising player details, comments, and payment status, Approve / Reject actions, and the time left before the automatic refund.
+- **Confirmed bookings table** — live operational view allowing modification or cancellation up to 1 hour before kickoff. For deposit bookings, the manager can optionally mark the at-venue balance received (§6.6). **Cancellation is refund-gated:** a paid booking cannot be cancelled until an SSLCommerz refund clears (§6.4). Until then the slot stays locked and cannot be resold.
 - **Slot calendar** — week view with inline edits, bulk price/promo/block, one-off slots, and date closures, built from the weekly schedule (Epic 3).
-- **Booking export** — download booking history for a date range as CSV (date, slot, booker, amount, gateway, payment and refund status) for offline accounting.
+- **Report a team or captain** — from any of their venue's bookings, the manager can report the captain or the whole team to the admins. The report lands in the Dispute Center as a `USER_REPORT` alert (§5.8).
+- **Booking export** — download booking history for a date range as CSV (date, slot, booker, amount, amount paid online, balance due at the venue and whether it was marked received, gateway, payment and refund status) for offline accounting.
 - **Webhook settings** `[EXTENSION]` — endpoint registration, event subscriptions, delivery log, and a test-fire button.
 
 ### 5.8 Admin Dashboard
@@ -731,17 +783,20 @@ This section is the engineering core of the project. It is worth reading closely
 
 ### 6.1 Payment Flow (SSLCommerz)
 
-1. **Initiate** — checkout creates a `PENDING` transaction and calls SSLCommerz's initiate endpoint with `total_amount` as a decimal string in whole Taka (`booking.amount.toFixed(2)`, e.g. ৳500 → `"500.00"`), receiving a `GatewayPageURL`. The player is redirected to the hosted payment page (cards, bKash, Nagad, Rocket, Upay, internet banking).
-2. **Validate server-side** — the browser redirect to the success URL is **never trusted on its own**. Anyone can navigate to a success URL. Confirmation happens only when SSLCommerz's **IPN** reaches the server _and_ the transaction is independently re-validated through the validation API using `val_id`. Only a `VALID`/`VALIDATED` response flips the booking to `PAID`/`CONFIRMED`.
+1. **Initiate** — checkout creates a `PENDING` transaction and calls SSLCommerz's initiate endpoint with `total_amount` as a decimal string in whole Taka — the deposit or the full price, whichever the player chose (`booking.onlineAmount.toFixed(2)`, e.g. ৳500 → `"500.00"`, §6.6) — receiving a `GatewayPageURL`. The player is redirected to the hosted payment page (cards, bKash, Nagad, Rocket, Upay, internet banking).
+2. **Validate server-side** — the browser redirect to the success URL is **never trusted on its own**. Anyone can navigate to a success URL. Confirmation happens only when SSLCommerz's **IPN** reaches the server _and_ the transaction is independently re-validated through the validation API using `val_id`. Only a `VALID`/`VALIDATED` response, arriving while the hold is still live (§6.2), flips the booking to `CONFIRMED` — or to `AWAITING_APPROVAL` when the venue has auto-approval off (§6.7) — with `paymentStatus` `PAID`, or `DEPOSIT_PAID` for a deposit (§6.6).
 3. **Persist** — `tran_id` and `bank_tran_id` are stored on the `BookingContract` for later refund calls.
 
 ### 6.2 Anti–Double-Sell
 
 A slot must never sell twice. Three independent layers, each catching what the previous one misses:
 
-- **Atomic claim.** Booking creation runs in a Prisma `$transaction` that conditionally updates `SlotConfiguration.lifecycle` from `AVAILABLE` to `HELD` with the expected state — and `startsAt > now()` — in the `WHERE` clause, and creates the `BookingContract` only if that update affected exactly one row. The contract copies the slot's current price and start time at this point, so later price edits never change a held or booked contract. The loser of a race sees `count === 0` and is rejected with `409`. There is no read-then-write gap for two requests to slip through.
-- **Database guarantee.** A partial unique index on `booking_contracts ("slotId") WHERE status IN ('HELD','CONFIRMED')` makes a second active booking on one slot impossible even under an application-logic bug. Declared via a raw SQL migration, since Prisma's DSL cannot express partial indexes. This layer exists precisely because the first layer is code, and code has bugs.
-- **Hold window.** On checkout the slot enters `HELD` for 10 minutes, tied to the pending transaction. If IPN validation never arrives, the hold expires and the slot returns to `AVAILABLE` — preventing both double-sell and inventory stranded by abandoned checkouts.
+- **Atomic claim.** Booking creation runs in a `db.transaction()` that conditionally updates `SlotConfiguration.lifecycle` from `AVAILABLE` to `HELD` with the expected state — and `startsAt > now()` — in the `WHERE` clause, and creates the `BookingContract` only if that update affected exactly one row. `.returning()` on the update hands back the slot's current price and start time in the same statement, and the contract copies them, so later price edits never change a held or booked contract. The loser of a race gets an empty array back and is rejected with `409`. There is no read-then-write gap for two requests to slip through.
+- **Database guarantee.** A partial unique index on `booking_contracts ("slotId") WHERE status IN ('HELD','AWAITING_APPROVAL','CONFIRMED')` makes a second active booking on one slot impossible even under an application-logic bug. Declared in the Drizzle schema with `uniqueIndex().where()`, so `drizzle-kit` writes it into the generated migration (§10.1). This layer exists precisely because the first layer is code, and code has bugs.
+- **Hold window.** The claim puts the slot in `HELD` for **15 minutes, and no more** — the whole payment window. The hold is a logical lock: `lifecycle = 'HELD'` and `holdExpiresAt` on the slot row, tied to the booker's pending contract. No database row lock or transaction stays open while the player is on the payment page; holding one across 15 minutes of someone's time would tie up a database connection per checkout and stall every other writer that touches the row. The atomic claim above already stops anyone else from taking a held slot. Confirmation is a conditional update too, and succeeds only while `holdExpiresAt > now()`.
+  - **Window closes** — the expiry job cancels the contract, returns the slot to `AVAILABLE` (unlocking it for everyone), and, for Stripe, cancels the Payment Intent (`stripe.paymentIntents.cancel`) so the payment can no longer complete. Abandoned checkouts never strand inventory.
+  - **Paid in time** — once a full or deposit payment (§6.6) is validated inside the window, the slot becomes `BOOKED` and stays locked to the booker, who captains its team (Epic 2), until the booking completes or is cancelled through §6.4. The booking is confirmed at once, or waits for the manager's approval when the venue has auto-approval off (§6.7).
+  - **Paid too late** — a gateway can still take money after the window closes: an SSLCommerz session left open on its hosted page, or a Stripe payment that succeeds in the instant before its Payment Intent is cancelled. That payment is validated as usual but never confirms the booking. It is refunded in full automatically, with the gateway fee absorbed by the platform; the player gets a `REFUND_UPDATE` notification, and a `LATE_PAYMENT_REFUND` `AdminAlert` records it. A refund that fails follows the refund-retry path in §6.4.
 
 ### 6.3 Idempotency & The Transactional Outbox `[EXTENSION]`
 
@@ -799,7 +854,9 @@ A team member withdrawing is not a refund event — members pay nothing (Epic 2)
                                 refund-retry job with exponential backoff
 ```
 
-**The guard:** the cancel handler rejects any manager cancellation where `paymentStatus === 'PAID' && refundStatus !== 'SUCCEEDED'`. The slot staying locked on failure is deliberate — releasing it would let the venue resell inventory a player has paid for and not been refunded.
+Refunds cover what the platform collected online — the deposit or the full price (`onlineAmount`, §6.6). A balance already paid at the venue is settled between the player and the venue.
+
+**The guard:** the cancel handler rejects any manager cancellation where `paymentStatus` is `PAID` or `DEPOSIT_PAID` and `refundStatus !== 'SUCCEEDED'`. The slot staying locked on failure is deliberate — releasing it would let the venue resell inventory a player has paid for and not been refunded.
 
 ### 6.5 Dual Gateway — Stripe (International Cards) + SSLCommerz (Domestic)
 
@@ -820,13 +877,13 @@ SSLCommerz covers every payment method a Bangladesh-based player needs: local Vi
 
 #### Stripe payment flow
 
-1. **Initiate** — `POST /api/bookings/:id/checkout` with `gateway: STRIPE` in the body. Backend creates a Stripe Payment Intent (`stripe.paymentIntents.create`) with `amount = booking.amount * 100` (Stripe takes the smallest currency unit as an integer — BDT is a two-decimal currency, so ৳500 → `50000` paisa), `currency: 'bdt'`, `metadata: { bookingId }`, and `idempotencyKey: bookingId`. Returns `{ clientSecret }` to the frontend.
+1. **Initiate** — `POST /api/bookings/:id/checkout` with `gateway: STRIPE` in the body. Backend creates a Stripe Payment Intent (`stripe.paymentIntents.create`) with `amount = booking.onlineAmount * 100` (the deposit or the full price, §6.6) (Stripe takes the smallest currency unit as an integer — BDT is a two-decimal currency, so ৳500 → `50000` paisa), `currency: 'bdt'`, `metadata: { bookingId }`, and `idempotencyKey: bookingId`. Returns `{ clientSecret }` to the frontend.
 2. **Collect & confirm** — Stripe Elements card input collects PAN, expiry, CVC. Frontend calls `stripe.confirmCardPayment(clientSecret)`. No card data ever reaches the server.
 3. **Webhook confirmation** — Stripe delivers `payment_intent.succeeded` to `POST /api/stripe/webhook`. The handler:
-   - Verifies the Stripe-Signature header with `stripe.webhooks.constructEvent(rawBody, sig, STRIPE_WEBHOOK_SECRET)`. Rejects any request that fails verification.
+   - Verifies the Stripe-Signature header with `stripe.webhooks.constructEvent(rawBody, sig, STRIPE_WEBHOOK_SECRET)`, where `rawBody` is the untouched request body from `@RawBody()` (§1.4) — never `JSON.stringify(req.body)`, which does not reproduce the signed bytes. Rejects any request that fails verification.
    - Looks up the `BookingContract` by `metadata.bookingId`.
    - Inserts into `idempotency_keys` with key `stripe:{paymentIntentId}:succeeded` inside the same transaction as the state change. Duplicate webhook → unique constraint fires → transaction rolls back → handler returns `200` with the cached response (same behaviour as SSLCommerz IPN, §6.3).
-   - Flips `BookingContract.status` to `CONFIRMED`, `paymentStatus` to `PAID`, writes `stripePaymentIntentId`.
+   - Flips `BookingContract.status` to `CONFIRMED` (or `AWAITING_APPROVAL`, §6.7) and `paymentStatus` to `PAID` (or `DEPOSIT_PAID`, §6.6), and writes `stripePaymentIntentId`.
 4. **Failed payment** — `payment_intent.payment_failed` webhook sets `paymentStatus` back to `UNPAID`, releases the `HELD` slot to `AVAILABLE`.
 
 #### Stripe refund flow
@@ -848,23 +905,43 @@ Stripe refunds mirror the SSLCommerz refund-gated state machine (§6.4) exactly 
 
 #### Schema additions
 
-```prisma
-enum PaymentGateway {
-  SSLCOMMERZ
-  STRIPE
-}
+```ts
+export const paymentGateway = pgEnum("payment_gateway", ["SSLCOMMERZ", "STRIPE"]);
 ```
 
-Fields added to `BookingContract`:
+Columns added to `bookingContracts`:
 
-```prisma
-paymentGateway        PaymentGateway?   // set on checkout initiation
-stripePaymentIntentId String?           // stored on Stripe checkout; used for refund
+```ts
+paymentGateway: paymentGateway(), // set on checkout initiation
+stripePaymentIntentId: text(), // stored on Stripe checkout; used for refund
 ```
 
 #### Free tier note
 
 Stripe charges 2.9 % + $0.30 per successful transaction (no monthly fee, no setup cost). SSLCommerz charges 1.5–2 % depending on method. Both are pay-per-use and incur no cost until a payment actually succeeds — appropriate for free-tier launch with zero upfront infrastructure spend. The MaxMind GeoLite2 database is free and bundled as a binary asset; no API subscription is required.
+
+### 6.6 Deposits — Manager-Set Minimum Payment
+
+A venue can let players book by paying part of the price online and the rest at the venue.
+
+- **Setting.** Each venue has `minDepositPercent`, a whole percentage from 1 to 100. The floor is the manager's decision: they set it in the venue settings, and the platform imposes no minimum of its own. The default, 100, means full payment only.
+- **Checkout choice.** When the venue's minimum is below 100, checkout offers two options: pay the deposit, or pay in full. The deposit is `ceil(amount × minDepositPercent / 100)` in whole Taka, rounded up so the venue never receives less than its minimum. The choice is stored as `paymentOption`, and the amount charged through the gateway as `onlineAmount`. Both gateways are sent `onlineAmount`, never `amount` (§10.1).
+- **Confirmation.** A validated deposit confirms the booking exactly as a full payment does: inside the hold window only (§6.2), the slot becomes `BOOKED` and locked to the booker, and the team is created. The only difference is `paymentStatus = DEPOSIT_PAID` instead of `PAID`. The IPN or webhook amount is checked against `onlineAmount`.
+- **The balance.** `amount − onlineAmount` is paid directly to the venue. Turfifa never charges, tracks, or guarantees it: a manager who enables deposits has agreed to collect the rest from the customer, and once the two parties meet, Turfifa carries no liability for it. My Bookings shows the balance as "৳X due at the venue" for the player's information only. For their own records, the manager _may_ mark a balance received from the confirmed-bookings table (`balanceCollectedAt`). It is optional, and nothing in the booking, the refund, or the match depends on it. A manager with a problem can report the team or its captain (§5.7).
+- **Refunds** cover `onlineAmount` only (§6.4).
+- **Changing the setting** affects new checkouts only. A contract keeps the deposit terms it was booked with.
+
+### 6.7 Booking Approval
+
+Auto-approval is a venue setting (`autoApproveBookings`), on by default. With it on, a validated payment confirms the booking at once (§6.1). With it off, the manager vets each booking after the player has paid:
+
+1. **Pay** — the player pays the deposit or the full price inside the 15-minute window, exactly as with auto-approval on (§6.2).
+2. **Wait** — the validated payment moves the booking to `AWAITING_APPROVAL` and the slot to `BOOKED`, locked to the booker, so nobody else can claim it. The manager gets a `BOOKING_AWAITING_APPROVAL` notification and the booking appears in their incoming requests queue (§5.7). The player sees "Awaiting venue approval" in My Bookings.
+3. **Decide** — the manager approves or rejects within **9 hours** of the payment, or before kickoff if that comes sooner (`approvalDeadlineAt`).
+   - **Approve** → `CONFIRMED`. The team is created and the player notified, as for any confirmed booking.
+   - **Reject, or no answer by the deadline** → an automatic full refund of `onlineAmount`, as for a manager cancellation (§6.4). The refund-gated state machine applies: the slot stays locked until the refund succeeds, then returns to `AVAILABLE`.
+
+In Phase 1 the deadline is enforced by the same sweep that expires holds; Phase 2 moves it to a delayed `booking-approval-expiry` job (Epic 5). Changing the setting affects new bookings only.
 
 ---
 
@@ -1008,7 +1085,7 @@ Aggregates are computed server-side in dedicated analytics endpoints (`GET /api/
 +-------------------------------------------------------------------------+
 ```
 
-Positions are listed by rating, best first; a position the player has locked stays first and shows a lock icon (Epic 10). Strengths and weaknesses that have reached the threshold show as chips under the radar, and approved endorsement comments are listed below the header — anonymous ones without the endorser's name. A Played for fun count sits beside Matches Played (Epic 9).
+Positions are listed by rating, best first; a position the player has locked stays first and shows a lock icon (Epic 10). The top 5 strengths and bottom 5 weaknesses by trait score (Epic 10) show as chips under the radar, and approved endorsement comments are listed below the header — anonymous ones without the endorser's name. A Played for fun count sits beside Matches Played (Epic 9).
 
 ### 9.2 Global Match Button Utility
 
@@ -1034,457 +1111,413 @@ The venue availability grid, subscribed to that venue's realtime room. On a push
 
 ---
 
-## 10. Database Schema (Prisma / PostgreSQL)
+## 10. Database Schema (Drizzle / PostgreSQL)
 
-Lives in `packages/db/prisma/schema.prisma` — owned by the shared package, not by `apps/api`, so the worker and any future service consume the same generated client rather than each defining their own.
+Lives in `packages/db/src/schema.ts` — owned by the shared package, not by `apps/api`, so the worker and any future service import the same tables and the same `createDb()` rather than each defining their own. The schema is plain TypeScript, so there is no generated client and no generate step: row types are inferred straight from the table definitions.
 
 Fully normalised: real foreign keys, explicit join tables, and native Postgres enums. Soft delete (`isDeleted` + `deletedAt`) and `createdAt`/`updatedAt` on every primary entity. Pure join and audit rows — memberships, endorsements, tokens, outbox, deliveries, schedule rows — are hard-deleted by design, because they carry no independent meaning; soft-deleting the parent is what matters, and blanket soft delete on join tables quietly breaks uniqueness constraints. Match-log records are hard-deleted too, by the history limit in Epic 9.
 
-**Scope:** 10 domain modules, 34 enums (30 core, 4 extension), full relational modelling, soft delete, timestamps, and `@@map()` throughout.
+**Scope:** 10 domain modules, 34 enums (30 core, 4 extension), full relational modelling, soft delete, timestamps, and snake_case table names throughout.
 
-```prisma
-// packages/db/prisma/schema.prisma
+```ts
+// packages/db/drizzle.config.ts
 
-generator client {
-  provider = "prisma-client-js"
-}
+import { defineConfig } from "drizzle-kit";
 
-datasource db {
-  provider  = "postgresql"
-  url       = env("DATABASE_URL") // Supabase Supavisor pooler — application queries
-  directUrl = env("DIRECT_URL")   // session-mode/direct — migrations + Prisma Studio (§1)
-}
+export default defineConfig({
+  dialect: "postgresql",
+  schema: "./src/schema.ts",
+  out: "./drizzle", // generated SQL migrations + snapshots, committed
+  dbCredentials: { url: process.env.DIRECT_URL! }, // session-mode/direct — migrations + Drizzle Studio (§1)
+  schemaFilter: ["public"], // Supabase's own auth/storage schemas are never diffed
+});
+```
+
+```ts
+// packages/db/src/client.ts
+
+import { drizzle } from "drizzle-orm/node-postgres";
+import * as relations from "./relations";
+import * as schema from "./schema";
+
+// DATABASE_URL — Supabase Supavisor pooler, application queries (§1)
+export const createDb = (url = process.env.DATABASE_URL!) =>
+  drizzle({ connection: url, schema: { ...schema, ...relations } });
+
+export type Db = ReturnType<typeof createDb>;
+```
+
+```ts
+// packages/db/src/schema.ts
+
+import { sql } from "drizzle-orm";
+import {
+  boolean,
+  date,
+  doublePrecision,
+  index,
+  integer,
+  jsonb,
+  pgEnum,
+  pgTable,
+  text,
+  timestamp,
+  unique,
+  uniqueIndex,
+  uuid,
+  varchar,
+} from "drizzle-orm/pg-core";
+
+// ── Column helpers ──────────────────────────────────────────────────────
+// Tables are snake_case; columns take their TS key as their name (camelCase).
+
+const id = () => uuid().primaryKey().defaultRandom();
+const timestamptz = () => timestamp({ withTimezone: true }); // every instant is UTC (§10.1)
+const defaultNow = () => timestamptz().notNull().defaultNow();
+const autoUpdated = () => defaultNow().$onUpdate(() => new Date());
+
+// isDeleted + deletedAt on every primary entity
+const softDelete = () => ({
+  isDeleted: boolean().notNull().default(false),
+  deletedAt: timestamptz(),
+});
 
 // ── Enums ───────────────────────────────────────────────────────────────
 
-enum UserRole {
-  PLAYER
-  TURF_MANAGER
-  ADMIN
-}
+export const userRole = pgEnum("user_role", ["PLAYER", "TURF_MANAGER", "ADMIN"]);
 
-enum AccountStatus {
-  ACTIVE
-  LIMITED
-  FROZEN
-  BANNED
-}
+export const accountStatus = pgEnum("account_status", ["ACTIVE", "LIMITED", "FROZEN", "BANNED"]);
 
-enum MatchStatusState {
-  IDLE
-  ORGANIZING
-  INTERESTED
-}
+export const matchStatusState = pgEnum("match_status_state", ["IDLE", "ORGANIZING", "INTERESTED"]);
 
-enum AttributeCode {
-  ATT
-  PAS
-  STA
-  SPE
-  TEC
-  DEF
-}
+export const attributeCode = pgEnum("attribute_code", ["ATT", "PAS", "STA", "SPE", "TEC", "DEF"]);
 
-enum SurfaceType {
-  INDOOR
-  ARTIFICIAL_TURF
-  NATURAL_GRASS
-}
+export const surfaceType = pgEnum("surface_type", ["INDOOR", "ARTIFICIAL_TURF", "NATURAL_GRASS"]);
 
-enum PlayerFormat {
-  FORMAT_5V5
-  FORMAT_6V6
-  FORMAT_7V7
-}
+export const playerFormat = pgEnum("player_format", ["FORMAT_5V5", "FORMAT_6V6", "FORMAT_7V7"]);
 
-enum SlotTimeType {
-  MORNING
-  AFTERNOON
-  EVENING
-  NIGHT
-}
+export const slotTimeType = pgEnum("slot_time_type", ["MORNING", "AFTERNOON", "EVENING", "NIGHT"]);
 
-enum SlotLifecycle {
-  AVAILABLE
-  HELD
-  BOOKED
-  BLOCKED // closed by the manager; never claimable
-}
+export const slotLifecycle = pgEnum("slot_lifecycle", [
+  "AVAILABLE",
+  "HELD",
+  "BOOKED",
+  "BLOCKED", // closed by the manager; never claimable
+]);
 
-enum BookingStatus {
-  HELD
-  PENDING
-  CONFIRMED
-  CANCELLED
-  COMPLETED
-}
+export const bookingStatus = pgEnum("booking_status", [
+  "HELD",
+  "PENDING",
+  "AWAITING_APPROVAL", // paid; waiting for the manager because the venue has auto-approval off (§6.7)
+  "CONFIRMED",
+  "CANCELLED",
+  "COMPLETED",
+]);
 
-enum PaymentStatus {
-  UNPAID
-  PENDING
-  PAID
-  REFUND_PENDING
-  REFUNDED
-}
+export const paymentStatus = pgEnum("payment_status", [
+  "UNPAID",
+  "PENDING",
+  "DEPOSIT_PAID", // the venue's minimum was paid online; the balance is due at the venue (§6.6)
+  "PAID",
+  "REFUND_PENDING",
+  "REFUNDED",
+]);
 
-enum RefundStatus {
-  NONE
-  REQUESTED
-  SUCCEEDED
-  FAILED
-}
+export const refundStatus = pgEnum("refund_status", ["NONE", "REQUESTED", "SUCCEEDED", "FAILED"]);
 
-enum Position {
-  ST
-  CF
-  LW
-  RW
-  LM
-  RM
-  CAM
-  CM
-  CDM
-  CB
-  LB
-  RB
-  GK
-}
+export const paymentOption = pgEnum("payment_option", ["DEPOSIT", "FULL"]); // §6.6
 
-enum TeamMemberRole {
-  CAPTAIN
-  VICE_CAPTAIN // up to 2 per team (Epic 2)
-  MEMBER
-}
+export const position = pgEnum("position", [
+  "ST",
+  "CF",
+  "LW",
+  "RW",
+  "LM",
+  "RM",
+  "CAM",
+  "CM",
+  "CDM",
+  "CB",
+  "LB",
+  "RB",
+  "GK",
+]);
 
-enum RequestDirection {
-  REQUESTED
-  OFFERED
-}
+export const teamMemberRole = pgEnum("team_member_role", [
+  "CAPTAIN",
+  "VICE_CAPTAIN", // up to 2 per team (Epic 2)
+  "MEMBER",
+]);
 
-enum RequestStatus {
-  PENDING
-  ACCEPTED
-  DECLINED
-  INVALIDATED // the player joined another match that day (Epic 2)
-}
+export const requestDirection = pgEnum("request_direction", ["REQUESTED", "OFFERED"]);
 
-enum AdminAlertType {
-  LATE_PULL_OUT
-  ATTRIBUTE_DISPUTE
-  USER_REPORT
-  REFUND_FAILURE
-  REFRESH_TOKEN_REUSE // a rotated refresh token was replayed (Epic 1)
-}
+export const requestStatus = pgEnum("request_status", [
+  "PENDING",
+  "ACCEPTED",
+  "DECLINED",
+  "INVALIDATED", // the player joined another match that day (Epic 2)
+]);
 
-enum AdminAlertStatus {
-  OPEN
-  REVIEWING
-  RESOLVED
-}
+export const adminAlertType = pgEnum("admin_alert_type", [
+  "LATE_PULL_OUT",
+  "ATTRIBUTE_DISPUTE",
+  "USER_REPORT",
+  "REFUND_FAILURE",
+  "REFRESH_TOKEN_REUSE", // a rotated refresh token was replayed (Epic 1)
+  "LATE_PAYMENT_REFUND", // a payment validated after its hold expired was refunded in full (§6.2)
+]);
 
-enum NotificationType {
-  BOOKING_CONFIRMED
-  BOOKING_CANCELLED
-  REFUND_UPDATE
-  MATCH_INVITE
-  ENDORSEMENT_REQUEST
-  CLUB_INVITE          // invite or join-request received (Epic 7)
-  DIRECT_MESSAGE       // new DM received (Epic 8)
-  TEAM_JOIN_REQUEST    // join request received — captain and VCs (Epic 2)
-  MATCH_RESULT_DUE     // match ended; captain and VCs may submit (Epic 9)
-  MATCH_RESULT_VOTE    // result submitted; participants asked to vote (Epic 9)
-  MATCH_RESULT_DISPUTED  // vote fell short; captain and VCs asked to resubmit (Epic 9)
-  MATCH_RESULT_ACCEPTED  // result accepted; stats applied (Epic 9)
-  MATCH_RESULT_DISCARDED // result will not count (Epic 9)
-}
+export const adminAlertStatus = pgEnum("admin_alert_status", ["OPEN", "REVIEWING", "RESOLVED"]);
 
-enum PaymentGateway {
-  SSLCOMMERZ
-  STRIPE
-}
+export const notificationType = pgEnum("notification_type", [
+  "BOOKING_CONFIRMED",
+  "BOOKING_AWAITING_APPROVAL", // to the manager: a paid booking needs approval (§6.7)
+  "BOOKING_CANCELLED",
+  "REFUND_UPDATE",
+  "MATCH_INVITE",
+  "ENDORSEMENT_REQUEST",
+  "CLUB_INVITE", // invite or join-request received (Epic 7)
+  "DIRECT_MESSAGE", // new DM received (Epic 8)
+  "TEAM_JOIN_REQUEST", // join request received — captain and VCs (Epic 2)
+  "MATCH_RESULT_DUE", // match ended; captain and VCs may submit (Epic 9)
+  "MATCH_RESULT_VOTE", // result submitted; participants asked to vote (Epic 9)
+  "MATCH_RESULT_DISPUTED", // vote fell short; captain and VCs asked to resubmit (Epic 9)
+  "MATCH_RESULT_ACCEPTED", // result accepted; stats applied (Epic 9)
+  "MATCH_RESULT_DISCARDED", // result will not count (Epic 9)
+]);
 
-enum ClubPrivacy {
-  OPEN
-  INVITE_ONLY
-  CLOSED
-}
+export const paymentGateway = pgEnum("payment_gateway", ["SSLCOMMERZ", "STRIPE"]);
 
-enum ClubMemberRole {
-  OWNER
-  ADMIN
-  MEMBER
-}
+export const clubPrivacy = pgEnum("club_privacy", ["OPEN", "INVITE_ONLY", "CLOSED"]);
 
-enum ClubInviteDirection {
-  INVITED    // owner/admin → player
-  REQUESTED  // player → club (open clubs only)
-}
+export const clubMemberRole = pgEnum("club_member_role", ["OWNER", "ADMIN", "MEMBER"]);
 
-enum ClubInviteStatus {
-  PENDING
-  ACCEPTED
-  DECLINED
-  EXPIRED
-}
+export const clubInviteDirection = pgEnum("club_invite_direction", [
+  "INVITED", // owner/admin → player
+  "REQUESTED", // player → club (open clubs only)
+]);
 
-enum ChatRoomType {
-  GLOBAL
-  CLUB
-  DIRECT
-}
+export const clubInviteStatus = pgEnum("club_invite_status", [
+  "PENDING",
+  "ACCEPTED",
+  "DECLINED",
+  "EXPIRED",
+]);
 
-enum ChatSenderPermission {
-  FULL     // can read and post
-  READONLY // can read only (Turf Manager in GLOBAL room)
-}
+export const chatRoomType = pgEnum("chat_room_type", ["GLOBAL", "CLUB", "DIRECT"]);
 
-enum MatchResultStatus {
-  AWAITING_RESULT
-  VOTING                // 24h
-  AWAITING_RESUBMISSION
-  REVOTING              // 72h
-  ACCEPTED
-  DISCARDED
-}
+export const chatSenderPermission = pgEnum("chat_sender_permission", [
+  "FULL", // can read and post
+  "READONLY", // can read only (Turf Manager in GLOBAL room)
+]);
 
-enum VoteValue {
-  UP
-  DOWN
-}
+export const matchResultStatus = pgEnum("match_result_status", [
+  "AWAITING_RESULT",
+  "VOTING", // 24h
+  "AWAITING_RESUBMISSION",
+  "REVOTING", // 72h
+  "ACCEPTED",
+  "DISCARDED",
+]);
 
-enum TraitKind {
-  STRENGTH
-  WEAKNESS
-}
+export const voteValue = pgEnum("vote_value", ["UP", "DOWN"]);
 
-enum ModerationStatus {
-  PENDING
-  APPROVED
-  REJECTED
-}
+export const traitKind = pgEnum("trait_kind", ["STRENGTH", "WEAKNESS"]);
 
-enum PriceRuleScope {
-  DATE       // one date — beats the two below
-  DATE_RANGE // beats ALWAYS
-  ALWAYS     // beats the band price
-}
+export const moderationStatus = pgEnum("moderation_status", ["PENDING", "APPROVED", "REJECTED"]);
+
+export const priceRuleScope = pgEnum("price_rule_scope", [
+  "DATE", // one date — beats the two below
+  "DATE_RANGE", // beats ALWAYS
+  "ALWAYS", // beats the band price
+]);
 
 // ── Core identity ───────────────────────────────────────────────────────
 
-model User {
-  id                String        @id @default(uuid())
-  email             String        @unique
-  passwordHash      String
-  fullName          String
-  role              UserRole
-  accountStatus     AccountStatus @default(ACTIVE)
-  emailVerified     Boolean       @default(false)
-  phoneOptional     String?
-  avatarUrl         String?
-  gateways          String[]      @default([]) // preferred payment method tags: bKash, Nagad, Upay, Others
-  customGatewayText String?
-  isDeleted         Boolean       @default(false)
-  deletedAt         DateTime?
-  createdAt         DateTime      @default(now())
-  updatedAt         DateTime      @updatedAt
+export const users = pgTable(
+  "users",
+  {
+    id: id(),
+    email: text().notNull().unique(),
+    passwordHash: text().notNull(),
+    fullName: text().notNull(),
+    role: userRole().notNull(),
+    accountStatus: accountStatus().notNull().default("ACTIVE"),
+    emailVerified: boolean().notNull().default(false),
+    phoneOptional: text(),
+    avatarUrl: text(),
+    gateways: text().array().notNull().default(sql`'{}'`), // preferred payment method tags: bKash, Nagad, Upay, Others
+    customGatewayText: text(),
+    ...softDelete(),
+    createdAt: defaultNow(),
+    updatedAt: autoUpdated(),
+  },
+  (t) => [index("users_role_idx").on(t.role)],
+);
 
-  playerProfile        PlayerProfile?
-  managedVenues         FieldVenue[]            @relation("VenueManager")
-  hostedTeams            Team[]                  @relation("TeamCaptain")
-  teamMemberships        TeamMembership[]
-  teamJoinRequests        TeamJoinRequest[]
-  bookings                BookingContract[]
-  endorsementsGiven       Endorsement[]           @relation("EndorsementAuthor")
-  endorsementsReceived    Endorsement[]           @relation("EndorsementSubject")
-  authoredReviews          Review[]                @relation("ReviewAuthor")
-  notifications            Notification[]
-  adminAlertsRaised       AdminAlert[]            @relation("AlertSubject")
-  adminAlertsResolved     AdminAlert[]            @relation("AlertResolver")
-  emailVerificationTokens EmailVerificationToken[]
-  passwordResetTokens      PasswordResetToken[]
-  refreshTokens            RefreshToken[]
-  oauthAccounts            OAuthAccount[]
-  webhookSubscriptions     WebhookSubscription[]
-  ownedClubs               Club[]                  @relation("ClubOwner")
-  clubMembership           ClubMembership?         // null if not in any club
-  sentClubInvites          ClubInvite[]            @relation("ClubInviteSender")
-  receivedClubInvites      ClubInvite[]            @relation("ClubInviteRecipient")
-  chatRoomMemberships      ChatRoomMember[]
-  sentChatMessages         ChatMessage[]           @relation("ChatMessageSender")
-  matchLogEntries          MatchLogEntry[]
-  matchResultSubmissions   MatchResultSubmission[]
-  matchResultPlayerStats   MatchResultPlayerStat[]
-  matchResultVotes         MatchResultVote[]
+export const playerProfiles = pgTable("player_profiles", {
+  id: id(),
+  userId: uuid()
+    .notNull()
+    .unique()
+    .references(() => users.id),
+  positions: position().array().notNull(), // 1–3, chosen at registration
+  lockedPosition: position(), // player-locked preferred position, always shown first (Epic 10)
+  currentStatus: matchStatusState().notNull().default("IDLE"),
+  cooldownExpiryTimestamp: timestamptz(),
+  accumulatedStars: integer().notNull().default(0), // star-player picks from accepted results (Epic 9)
+  matchesPlayed: integer().notNull().default(0), // every logged match
+  verifiedMatches: integer().notNull().default(0), // accepted results; Played for fun = matchesPlayed - verifiedMatches
+  goals: integer().notNull().default(0), // accepted results only
+  assists: integer().notNull().default(0), // accepted results only
+  heightCm: integer(),
+  weightKg: integer(),
+  overallRating: integer().notNull().default(0), // rating at the position shown first (Epic 10); stored for tier and Ladder queries
+  ...softDelete(),
+  createdAt: defaultNow(),
+  updatedAt: autoUpdated(),
+});
 
-  @@index([role])
-  @@map("users")
-}
-
-model PlayerProfile {
-  id                     String            @id @default(uuid())
-  userId                 String            @unique
-  user                   User              @relation(fields: [userId], references: [id])
-  positions              Position[]        // 1–3, chosen at registration
-  lockedPosition         Position?         // player-locked preferred position, always shown first (Epic 10)
-  currentStatus          MatchStatusState  @default(IDLE)
-  cooldownExpiryTimestamp DateTime?
-  accumulatedStars        Int               @default(0) // star-player picks from accepted results (Epic 9)
-  matchesPlayed           Int               @default(0) // every logged match
-  verifiedMatches         Int               @default(0) // accepted results; Played for fun = matchesPlayed - verifiedMatches
-  goals                   Int               @default(0) // accepted results only
-  assists                 Int               @default(0) // accepted results only
-  heightCm                Int?
-  weightKg                Int?
-  overallRating           Int               @default(0) // rating at the position shown first (Epic 10); stored for tier and Ladder queries
-  isDeleted               Boolean           @default(false)
-  deletedAt                DateTime?
-  createdAt                DateTime          @default(now())
-  updatedAt                DateTime          @updatedAt
-
-  attributes PlayerAttribute[]
-
-  @@map("player_profiles")
-}
-
-model PlayerAttribute {
-  id              String        @id @default(uuid())
-  playerProfileId String
-  playerProfile   PlayerProfile @relation(fields: [playerProfileId], references: [id])
-  code            AttributeCode
-  selfRating      Int           // 40–95; editable until the first endorsement arrives, then frozen (Epic 1)
-  value           Int           // current rating: 2-year average of counted endorsements, self-rating included (Epic 10)
-  createdAt       DateTime      @default(now())
-  updatedAt       DateTime      @updatedAt
-
-  @@unique([playerProfileId, code])
-  @@map("player_attributes")
-}
+export const playerAttributes = pgTable(
+  "player_attributes",
+  {
+    id: id(),
+    playerProfileId: uuid()
+      .notNull()
+      .references(() => playerProfiles.id),
+    code: attributeCode().notNull(),
+    selfRating: integer().notNull(), // 40–95; editable until the first endorsement arrives, then frozen (Epic 1)
+    value: integer().notNull(), // current rating: 2-year average of counted endorsements, self-rating included (Epic 10)
+    createdAt: defaultNow(),
+    updatedAt: autoUpdated(),
+  },
+  (t) => [unique().on(t.playerProfileId, t.code)],
+);
 
 // ── Endorsements & rating settings (Epic 10) ───────────────────────────
 
-model Endorsement {
-  id            String            @id @default(uuid())
-  subjectId     String            // the player being endorsed
-  subject       User              @relation("EndorsementSubject", fields: [subjectId], references: [id])
-  endorserId    String
-  endorser      User              @relation("EndorsementAuthor", fields: [endorserId], references: [id])
-  matchId       String?           // required at creation: an accepted match both were on; nulled if pruned
-  match         Match?            @relation(fields: [matchId], references: [id], onDelete: SetNull)
-  position      Position          // the subject's displayed position when written; picks the weights
-  overall       Int               // weighted from the scores, rounded to nearest
-  comment       String?
-  commentStatus ModerationStatus? // null when there is no comment; public only once APPROVED
-  isAnonymous   Boolean           @default(false) // hides the endorser from the player and the public, never from admins
-  isDeleted     Boolean           @default(false) // removed by an admin; no longer counted
-  deletedAt     DateTime?
-  createdAt     DateTime          @default(now())
+export const endorsements = pgTable(
+  "endorsements",
+  {
+    id: id(),
+    subjectId: uuid() // the player being endorsed
+      .notNull()
+      .references(() => users.id),
+    endorserId: uuid()
+      .notNull()
+      .references(() => users.id),
+    matchId: uuid() // required at creation: an accepted match both were on; nulled if pruned
+      .references(() => matches.id, { onDelete: "set null" }),
+    position: position().notNull(), // the subject's displayed position when written; picks the weights
+    overall: integer().notNull(), // weighted from the scores, rounded to nearest
+    comment: text(),
+    commentStatus: moderationStatus(), // null when there is no comment; public only once APPROVED
+    isAnonymous: boolean().notNull().default(false), // hides the endorser from the player and the public, never from admins
+    ...softDelete(), // removed by an admin; no longer counted
+    createdAt: defaultNow(),
+  },
+  (t) => [
+    unique().on(t.matchId, t.endorserId, t.subjectId), // once per teammate per match
+    index("endorsements_subject_created_idx").on(t.subjectId, t.createdAt), // the 2-year rating window
+    index("endorsements_comment_status_idx").on(t.commentStatus), // moderation queue
+  ],
+);
 
-  scores EndorsementScore[]
-  traits EndorsementTrait[]
+export const endorsementScores = pgTable(
+  "endorsement_scores",
+  {
+    id: id(),
+    endorsementId: uuid()
+      .notNull()
+      .references(() => endorsements.id, { onDelete: "cascade" }),
+    code: attributeCode().notNull(),
+    value: integer().notNull(), // within the admin's attribute range (default 40–100)
+  },
+  (t) => [unique().on(t.endorsementId, t.code)],
+);
 
-  @@unique([matchId, endorserId, subjectId]) // once per teammate per match
-  @@index([subjectId, createdAt])            // the 2-year rating window
-  @@index([commentStatus])                   // moderation queue
-  @@map("endorsements")
-}
+export const traits = pgTable("traits", {
+  id: id(),
+  name: text().notNull().unique(), // e.g. Finishing, Press Resistance, One-on-One (GK)
+  isActive: boolean().notNull().default(true), // a retired trait leaves the form but keeps its history
+  createdAt: defaultNow(),
+});
 
-model EndorsementScore {
-  id            String        @id @default(uuid())
-  endorsementId String
-  endorsement   Endorsement   @relation(fields: [endorsementId], references: [id], onDelete: Cascade)
-  code          AttributeCode
-  value         Int           // within the admin's attribute range (default 40–100)
+export const endorsementTraits = pgTable(
+  "endorsement_traits",
+  {
+    id: id(),
+    endorsementId: uuid()
+      .notNull()
+      .references(() => endorsements.id, { onDelete: "cascade" }),
+    traitId: uuid()
+      .notNull()
+      .references(() => traits.id),
+    kind: traitKind().notNull(),
+  },
+  (t) => [unique().on(t.endorsementId, t.traitId)], // a trait is a strength or a weakness, not both
+);
 
-  @@unique([endorsementId, code])
-  @@map("endorsement_scores")
-}
+export const positionWeights = pgTable(
+  "position_weights",
+  {
+    id: id(),
+    position: position().notNull(),
+    code: attributeCode().notNull(),
+    percent: integer().notNull(), // .45 is stored as 45; a position's six rows must sum to 100
+    updatedAt: autoUpdated(),
+  },
+  (t) => [unique().on(t.position, t.code)],
+);
 
-model Trait {
-  id        String   @id @default(uuid())
-  name      String   @unique // e.g. Finishing, Press Resistance, One-on-One (GK)
-  isActive  Boolean  @default(true) // a retired trait leaves the form but keeps its history
-  createdAt DateTime @default(now())
-
-  endorsements EndorsementTrait[]
-
-  @@map("traits")
-}
-
-model EndorsementTrait {
-  id            String      @id @default(uuid())
-  endorsementId String
-  endorsement   Endorsement @relation(fields: [endorsementId], references: [id], onDelete: Cascade)
-  traitId       String
-  trait         Trait       @relation(fields: [traitId], references: [id])
-  kind          TraitKind
-
-  @@unique([endorsementId, traitId]) // a trait is a strength or a weakness, not both
-  @@map("endorsement_traits")
-}
-
-model PositionWeight {
-  id        String        @id @default(uuid())
-  position  Position
-  code      AttributeCode
-  percent   Int           // .45 is stored as 45; a position's six rows must sum to 100
-  updatedAt DateTime      @updatedAt
-
-  @@unique([position, code])
-  @@map("position_weights")
-}
-
-model RatingSettings {
-  id                       Int      @id @default(1) // a single row, edited by admins
-  attributeMin             Int      @default(40)
-  attributeMax             Int      @default(100)
-  overallMin               Int      @default(40)
-  overallMax               Int      @default(100)
-  selfRatingMax            Int      @default(95)
-  aboveSelfMaxEndorsers    Int      @default(10) // different players needed to rate above selfRatingMax
-  traitThreshold           Int      @default(5)  // endorsements before a strength/weakness shows
-  windowMonths             Int      @default(24)
-  updatedById              String?
-  updatedAt                DateTime @updatedAt
-
-  @@map("rating_settings")
-}
+export const ratingSettings = pgTable("rating_settings", {
+  id: integer().primaryKey().default(1), // a single row, edited by admins
+  attributeMin: integer().notNull().default(40),
+  attributeMax: integer().notNull().default(100),
+  overallMin: integer().notNull().default(40),
+  overallMax: integer().notNull().default(100),
+  selfRatingMax: integer().notNull().default(95),
+  aboveSelfMaxEndorsers: integer().notNull().default(10), // different players needed to rate above selfRatingMax
+  strengthThreshold: integer().notNull().default(10), // trait score (strength ticks − weakness ticks) at or above which a strength shows
+  weaknessThreshold: integer().notNull().default(-25), // trait score at or below which a weakness shows
+  traitsShownPerSide: integer().notNull().default(5),
+  windowMonths: integer().notNull().default(24),
+  updatedById: uuid(),
+  updatedAt: autoUpdated(),
+});
 
 // ── Venues & slots ──────────────────────────────────────────────────────
 
-model FieldVenue {
-  id                  String        @id @default(uuid())
-  managerId           String
-  manager             User          @relation("VenueManager", fields: [managerId], references: [id])
-  title               String
-  shortDescription    String
-  fullDescription     String
-  location            String
-  surfaceType         SurfaceType
-  supportedFormats    PlayerFormat[]
-  amenities           String[]      @default([])
-  imageUrls           String[]      @default([])
-  rating               Float         @default(0)
-  slotDurationMinutes Int?          // set in the schedule wizard; no slots are generated while null
-  slotHorizonDays     Int           @default(20) // days ahead slots are generated — set by the manager
-  bookingWindowDays   Int           @default(20) // days ahead players can see and book; never above slotHorizonDays
-  isDeleted            Boolean       @default(false)
-  deletedAt             DateTime?
-  createdAt              DateTime      @default(now())
-  updatedAt              DateTime      @updatedAt
-
-  slots SlotConfiguration[]
-  teams Team[]
-  matches Match[]
-  reviews Review[] @relation("ReviewTargetVenue")
-  openingWindows VenueOpeningWindow[]
-  priceBands     VenuePriceBand[]
-  priceRules     VenuePriceRule[]
-  closures       VenueClosure[]
-
-  @@index([managerId])
-  @@index([surfaceType, rating])   // /explore filter + sort path
-  @@map("field_venues")
-}
+export const fieldVenues = pgTable(
+  "field_venues",
+  {
+    id: id(),
+    managerId: uuid()
+      .notNull()
+      .references(() => users.id),
+    title: text().notNull(),
+    shortDescription: text().notNull(),
+    fullDescription: text().notNull(),
+    location: text().notNull(),
+    surfaceType: surfaceType().notNull(),
+    supportedFormats: playerFormat().array().notNull(),
+    amenities: text().array().notNull().default(sql`'{}'`),
+    imageUrls: text().array().notNull().default(sql`'{}'`),
+    rating: doublePrecision().notNull().default(0),
+    slotDurationMinutes: integer(), // set in the schedule wizard; no slots are generated while null
+    slotHorizonDays: integer().notNull().default(20), // days ahead slots are generated — set by the manager
+    bookingWindowDays: integer().notNull().default(20), // days ahead players can see and book; never above slotHorizonDays
+    minDepositPercent: integer().notNull().default(100), // smallest share payable online to book, 1–100, set by the manager; 100 = full payment only (§6.6)
+    autoApproveBookings: boolean().notNull().default(true), // off: the manager approves each paid booking within 9 hours (§6.7)
+    ...softDelete(),
+    createdAt: defaultNow(),
+    updatedAt: autoUpdated(),
+  },
+  (t) => [
+    index("field_venues_manager_idx").on(t.managerId),
+    index("field_venues_surface_rating_idx").on(t.surfaceType, t.rating), // /explore filter + sort path
+  ],
+);
 
 // Weekly schedule & special prices (Epic 3) — a venue's settings.
 // Saving the wizard or removing a rule deletes the old rows and writes the new
@@ -1492,559 +1525,589 @@ model FieldVenue {
 // time and price — so they are deleted outright rather than soft-deleted.
 // All "HH:MM" values are Asia/Dhaka wall-clock times.
 
-model VenueOpeningWindow {
-  id        String     @id @default(uuid())
-  venueId   String
-  venue     FieldVenue @relation(fields: [venueId], references: [id], onDelete: Cascade)
-  dayOfWeek Int        // 0 = Sunday … 6 = Saturday; a day with no rows is an off day
-  opensAt   String     // "HH:MM"
-  closesAt  String     // "HH:MM"; earlier than opensAt = closes after midnight
-  createdAt DateTime   @default(now())
+export const venueOpeningWindows = pgTable(
+  "venue_opening_windows",
+  {
+    id: id(),
+    venueId: uuid()
+      .notNull()
+      .references(() => fieldVenues.id, { onDelete: "cascade" }),
+    dayOfWeek: integer().notNull(), // 0 = Sunday … 6 = Saturday; a day with no rows is an off day
+    opensAt: text().notNull(), // "HH:MM"
+    closesAt: text().notNull(), // "HH:MM"; earlier than opensAt = closes after midnight
+    createdAt: defaultNow(),
+  },
+  (t) => [index("venue_opening_windows_venue_day_idx").on(t.venueId, t.dayOfWeek)],
+);
 
-  @@index([venueId, dayOfWeek])
-  @@map("venue_opening_windows")
-}
+export const venuePriceBands = pgTable(
+  "venue_price_bands",
+  {
+    id: id(),
+    venueId: uuid()
+      .notNull()
+      .references(() => fieldVenues.id, { onDelete: "cascade" }),
+    name: text().notNull(), // defaults: Morning, Afternoon, Evening, Night; freely renamed
+    startsAt: text().notNull(), // "HH:MM"
+    endsAt: text().notNull(), // "HH:MM"; earlier than startsAt = runs past midnight
+    price: integer().notNull(), // integer BDT
+    weekendPrice: integer(), // Friday and Saturday; null = same as price
+    createdAt: defaultNow(),
+  },
+  (t) => [index("venue_price_bands_venue_idx").on(t.venueId)],
+);
 
-model VenuePriceBand {
-  id           String     @id @default(uuid())
-  venueId      String
-  venue        FieldVenue @relation(fields: [venueId], references: [id], onDelete: Cascade)
-  name         String     // defaults: Morning, Afternoon, Evening, Night; freely renamed
-  startsAt     String     // "HH:MM"
-  endsAt       String     // "HH:MM"; earlier than startsAt = runs past midnight
-  price        Int        // integer BDT
-  weekendPrice Int?       // Friday and Saturday; null = same as price
-  createdAt    DateTime   @default(now())
+export const venuePriceRules = pgTable(
+  "venue_price_rules",
+  {
+    id: id(),
+    venueId: uuid()
+      .notNull()
+      .references(() => fieldVenues.id, { onDelete: "cascade" }),
+    fromTime: text().notNull(), // "HH:MM" — applies to slots starting at or after this…
+    toTime: text().notNull(), // "HH:MM" — …and before this; earlier than fromTime = past midnight
+    scope: priceRuleScope().notNull(),
+    startDate: date(), // DATE: the day; DATE_RANGE: the first day; ALWAYS: null
+    endDate: date(), // DATE_RANGE: the last day, inclusive; otherwise null
+    price: integer().notNull(), // integer BDT
+    createdAt: defaultNow(), // the newer rule wins a tie within one scope
+  },
+  (t) => [index("venue_price_rules_venue_scope_idx").on(t.venueId, t.scope)],
+);
 
-  @@index([venueId])
-  @@map("venue_price_bands")
-}
+export const venueClosures = pgTable(
+  "venue_closures",
+  {
+    id: id(),
+    venueId: uuid()
+      .notNull()
+      .references(() => fieldVenues.id, { onDelete: "cascade" }),
+    startDate: date().notNull(),
+    endDate: date().notNull(), // inclusive
+    reason: text().notNull(),
+    createdAt: defaultNow(),
+  },
+  (t) => [index("venue_closures_venue_start_idx").on(t.venueId, t.startDate)],
+);
 
-model VenuePriceRule {
-  id        String         @id @default(uuid())
-  venueId   String
-  venue     FieldVenue     @relation(fields: [venueId], references: [id], onDelete: Cascade)
-  fromTime  String         // "HH:MM" — applies to slots starting at or after this…
-  toTime    String         // "HH:MM" — …and before this; earlier than fromTime = past midnight
-  scope     PriceRuleScope
-  startDate DateTime?      @db.Date // DATE: the day; DATE_RANGE: the first day; ALWAYS: null
-  endDate   DateTime?      @db.Date // DATE_RANGE: the last day, inclusive; otherwise null
-  price     Int            // integer BDT
-  createdAt DateTime       @default(now()) // the newer rule wins a tie within one scope
-
-  @@index([venueId, scope])
-  @@map("venue_price_rules")
-}
-
-model VenueClosure {
-  id        String     @id @default(uuid())
-  venueId   String
-  venue     FieldVenue @relation(fields: [venueId], references: [id], onDelete: Cascade)
-  startDate DateTime   @db.Date
-  endDate   DateTime   @db.Date // inclusive
-  reason    String
-  createdAt DateTime   @default(now())
-
-  @@index([venueId, startDate])
-  @@map("venue_closures")
-}
-
-model SlotConfiguration {
-  id                     String         @id @default(uuid())
-  fieldId                String
-  field                  FieldVenue     @relation(fields: [fieldId], references: [id])
-  slotDate               DateTime       @db.Date // Dhaka business day of the opening window that produced it
-  startsAt               DateTime       // real start instant (UTC)
-  endsAt                 DateTime       // real end instant (UTC)
-  timeType               SlotTimeType   // fixed standard window of startsAt — the player filter
-  baseStandardPrice      Int            // integer BDT
-  promotionalOfferPrice  Int?
-  lifecycle              SlotLifecycle  @default(AVAILABLE)
-  holdExpiresAt          DateTime?
-  isOverridden           Boolean        @default(false) // hand-edited or one-off; schedule edits leave it alone
-  isDeleted              Boolean        @default(false)
-  deletedAt              DateTime?
-  createdAt              DateTime       @default(now())
-  updatedAt              DateTime       @updatedAt
-
-  bookingContracts BookingContract[]
-  teams            Team[]
-
-  @@index([fieldId, slotDate])         // availability grid by day
-  @@index([lifecycle])                 // hold-expiry sweep
-  // Partial unique index over (fieldId, startsAt) WHERE "isDeleted" = false
-  // added via a raw SQL migration — keeps the rolling generator idempotent (§10.1).
-  @@map("slot_configurations")
-}
+export const slotConfigurations = pgTable(
+  "slot_configurations",
+  {
+    id: id(),
+    fieldId: uuid()
+      .notNull()
+      .references(() => fieldVenues.id),
+    slotDate: date().notNull(), // Dhaka business day of the opening window that produced it
+    startsAt: timestamptz().notNull(), // real start instant (UTC)
+    endsAt: timestamptz().notNull(), // real end instant (UTC)
+    timeType: slotTimeType().notNull(), // fixed standard window of startsAt — the player filter
+    baseStandardPrice: integer().notNull(), // integer BDT
+    promotionalOfferPrice: integer(),
+    lifecycle: slotLifecycle().notNull().default("AVAILABLE"),
+    holdExpiresAt: timestamptz(),
+    isOverridden: boolean().notNull().default(false), // hand-edited or one-off; schedule edits leave it alone
+    ...softDelete(),
+    createdAt: defaultNow(),
+    updatedAt: autoUpdated(),
+  },
+  (t) => [
+    index("slot_configurations_field_date_idx").on(t.fieldId, t.slotDate), // availability grid by day
+    index("slot_configurations_lifecycle_idx").on(t.lifecycle), // hold-expiry sweep
+    // Keeps the rolling generator idempotent (§10.1)
+    uniqueIndex("live_slot_start_time")
+      .on(t.fieldId, t.startsAt)
+      .where(sql`"isDeleted" = false`),
+  ],
+);
 
 // ── Booking & payments ──────────────────────────────────────────────────
 
-model BookingContract {
-  id                String        @id @default(uuid())
-  slotId            String
-  slot              SlotConfiguration @relation(fields: [slotId], references: [id])
-  bookerId          String        // pays for the slot and captains its team (Epic 2)
-  booker            User          @relation(fields: [bookerId], references: [id])
-  status            BookingStatus @default(HELD)
-  kickoffTimestamp  DateTime      // copied from slot.startsAt at claim time
-  cancelledById     String?
-  flaggedToAdmin    Boolean       @default(false)
+export const bookingContracts = pgTable(
+  "booking_contracts",
+  {
+    id: id(),
+    slotId: uuid()
+      .notNull()
+      .references(() => slotConfigurations.id),
+    bookerId: uuid() // pays for the slot and captains its team (Epic 2)
+      .notNull()
+      .references(() => users.id),
+    status: bookingStatus().notNull().default("HELD"),
+    kickoffTimestamp: timestamptz().notNull(), // copied from slot.startsAt at claim time
+    cancelledById: uuid(),
+    flaggedToAdmin: boolean().notNull().default(false),
 
-  amount                Int             // integer BDT
-  currency              String          @default("BDT")
-  paymentGateway        PaymentGateway? // set on checkout initiation; null until checkout starts
-  paymentStatus         PaymentStatus   @default(UNPAID)
-  sslTranId             String?
-  sslBankTranId         String?
-  stripePaymentIntentId String?         // set for STRIPE gateway; used for refunds
-  refundStatus          RefundStatus    @default(NONE)
-  refundedAt            DateTime?
+    amount: integer().notNull(), // integer BDT — the slot's full price
+    currency: text().notNull().default("BDT"),
+    paymentOption: paymentOption(), // DEPOSIT or FULL, chosen at checkout; null until checkout starts (§6.6)
+    onlineAmount: integer(), // integer BDT charged through the gateway — the deposit or the full price
+    balanceCollectedAt: timestamptz(), // optional: the manager marked the at-venue balance received; nothing depends on it (§6.6)
+    approvalDeadlineAt: timestamptz(), // set when a paid booking awaits approval: payment + 9 h, or kickoff if sooner (§6.7)
+    paymentGateway: paymentGateway(), // set on checkout initiation; null until checkout starts
+    paymentStatus: paymentStatus().notNull().default("UNPAID"),
+    sslTranId: text(),
+    sslBankTranId: text(),
+    stripePaymentIntentId: text(), // set for STRIPE gateway; used for refunds
+    refundStatus: refundStatus().notNull().default("NONE"),
+    refundedAt: timestamptz(),
 
-  isDeleted         Boolean       @default(false)
-  deletedAt         DateTime?
-  createdAt         DateTime      @default(now())
-  updatedAt         DateTime      @updatedAt
-
-  team     Team?
-  match    Match?
-  alerts   AdminAlert[]
-  notifications Notification[]
-
-  @@index([slotId])
-  @@index([bookerId])
-  @@index([status])
-  // Partial unique index over (slotId) WHERE status IN ('HELD','CONFIRMED')
-  // added via a follow-up raw SQL migration — see §6, Anti-Double-Sell.
-  @@map("booking_contracts")
-}
+    ...softDelete(),
+    createdAt: defaultNow(),
+    updatedAt: autoUpdated(),
+  },
+  (t) => [
+    index("booking_contracts_slot_idx").on(t.slotId),
+    index("booking_contracts_booker_idx").on(t.bookerId),
+    index("booking_contracts_status_idx").on(t.status),
+    // A slot sells once — see §6, Anti-Double-Sell
+    uniqueIndex("booking_active_slot")
+      .on(t.slotId)
+      .where(sql`status IN ('HELD','AWAITING_APPROVAL','CONFIRMED')`),
+  ],
+);
 
 // ── Reviews ─────────────────────────────────────────────────────────────
 
-model Review {
-  id                String           @id @default(uuid())
-  authorId          String
-  author            User             @relation("ReviewAuthor", fields: [authorId], references: [id])
-  venueId           String           // venue reviews only — player feedback is an Endorsement (Epic 10)
-  venue             FieldVenue       @relation("ReviewTargetVenue", fields: [venueId], references: [id])
-  matchId           String?          // the author's match at this venue that unlocked the review; nulled if pruned
-  match             Match?           @relation(fields: [matchId], references: [id], onDelete: SetNull)
-  rating            Int              // 1–5, validated at the service layer
-  comment           String
-  isDeleted         Boolean          @default(false)
-  deletedAt         DateTime?
-  createdAt         DateTime         @default(now())
-  updatedAt         DateTime         @updatedAt
-
-  @@unique([authorId, venueId]) // one review per player per venue; editing updates this row
-  @@index([venueId])
-  @@map("reviews")
-}
+export const reviews = pgTable(
+  "reviews",
+  {
+    id: id(),
+    authorId: uuid()
+      .notNull()
+      .references(() => users.id),
+    venueId: uuid() // venue reviews only — player feedback is an Endorsement (Epic 10)
+      .notNull()
+      .references(() => fieldVenues.id),
+    matchId: uuid() // the author's match at this venue that unlocked the review; nulled if pruned
+      .references(() => matches.id, { onDelete: "set null" }),
+    rating: integer().notNull(), // 1–5, validated at the service layer
+    comment: text().notNull(),
+    ...softDelete(),
+    createdAt: defaultNow(),
+    updatedAt: autoUpdated(),
+  },
+  (t) => [
+    unique().on(t.authorId, t.venueId), // one review per player per venue; editing updates this row
+    index("reviews_venue_idx").on(t.venueId),
+  ],
+);
 
 // ── Teams & matchmaking ─────────────────────────────────────────────────
 
-model Team {
-  id                String       @id @default(uuid())
-  bookingContractId String       @unique // one team per booking, created when the booking is confirmed (Epic 2)
-  bookingContract   BookingContract @relation(fields: [bookingContractId], references: [id])
-  captainId         String       // = the booking's bookerId
-  captain           User         @relation("TeamCaptain", fields: [captainId], references: [id])
-  fieldId           String       // copied from the booking's slot; a booking's slot never changes
-  field             FieldVenue   @relation(fields: [fieldId], references: [id])
-  slotId            String       // copied from the booking
-  slot              SlotConfiguration @relation(fields: [slotId], references: [id])
-  name              String?      // optional; shown on match log cards
-  isRecruiting      Boolean      @default(false) // listed on the Difficulty Ladder; accepts join requests
-  format            PlayerFormat
-  rosterLimit       Int          // derived from format, e.g. FORMAT_6V6 -> 12
-  isDeleted         Boolean      @default(false)
-  deletedAt         DateTime?
-  createdAt         DateTime     @default(now())
-  updatedAt         DateTime     @updatedAt
+export const teams = pgTable(
+  "teams",
+  {
+    id: id(),
+    bookingContractId: uuid() // one team per booking, created when the booking is confirmed (Epic 2)
+      .notNull()
+      .unique()
+      .references(() => bookingContracts.id),
+    captainId: uuid() // = the booking's bookerId
+      .notNull()
+      .references(() => users.id),
+    fieldId: uuid() // copied from the booking's slot; a booking's slot never changes
+      .notNull()
+      .references(() => fieldVenues.id),
+    slotId: uuid() // copied from the booking
+      .notNull()
+      .references(() => slotConfigurations.id),
+    name: text(), // optional; shown on match log cards
+    isRecruiting: boolean().notNull().default(false), // listed on the Difficulty Ladder; accepts join requests
+    format: playerFormat().notNull(),
+    rosterLimit: integer().notNull(), // derived from format, e.g. FORMAT_6V6 -> 12
+    ...softDelete(),
+    createdAt: defaultNow(),
+    updatedAt: autoUpdated(),
+  },
+  (t) => [index("teams_captain_idx").on(t.captainId)],
+);
 
-  memberships    TeamMembership[]
-  joinRequests   TeamJoinRequest[]
-  homeMatch      Match?            @relation("MatchHomeTeam")
-  awayMatch      Match?            @relation("MatchAwayTeam") // Phase 2 VS matches
-  logEntries     MatchLogEntry[]
-  notifications  Notification[]
+export const teamMemberships = pgTable(
+  "team_memberships",
+  {
+    id: id(),
+    teamId: uuid()
+      .notNull()
+      .references(() => teams.id),
+    playerId: uuid()
+      .notNull()
+      .references(() => users.id),
+    role: teamMemberRole().notNull().default("MEMBER"),
+    matchDate: date().notNull(), // copied from the slot's slotDate; backs the one-match-per-day index
+    joinedAt: defaultNow(),
+  },
+  (t) => [
+    unique().on(t.teamId, t.playerId),
+    // One match per day — see Epic 2
+    uniqueIndex("one_match_per_day")
+      .on(t.playerId, t.matchDate)
+      .where(sql`role <> 'CAPTAIN'`),
+  ],
+);
 
-  @@index([captainId])
-  @@map("teams")
-}
-
-model TeamMembership {
-  id        String          @id @default(uuid())
-  teamId    String
-  team      Team            @relation(fields: [teamId], references: [id])
-  playerId  String
-  player    User            @relation(fields: [playerId], references: [id])
-  role      TeamMemberRole  @default(MEMBER)
-  matchDate DateTime        @db.Date // copied from the slot's slotDate; backs the one-match-per-day index
-  joinedAt  DateTime        @default(now())
-
-  @@unique([teamId, playerId])
-  // Partial unique index over (playerId, matchDate) WHERE role <> 'CAPTAIN'
-  // added via a raw SQL migration — see Epic 2, one match per day.
-  @@map("team_memberships")
-}
-
-model TeamJoinRequest {
-  id        String            @id @default(uuid())
-  teamId    String
-  team      Team              @relation(fields: [teamId], references: [id])
-  playerId  String
-  player    User              @relation(fields: [playerId], references: [id])
-  direction RequestDirection  // 'requested' = player -> team, 'offered' = captain -> player
-  status    RequestStatus     @default(PENDING)
-  createdAt DateTime          @default(now())
-  updatedAt DateTime          @updatedAt
-
-  @@map("team_join_requests")
-}
+export const teamJoinRequests = pgTable("team_join_requests", {
+  id: id(),
+  teamId: uuid()
+    .notNull()
+    .references(() => teams.id),
+  playerId: uuid()
+    .notNull()
+    .references(() => users.id),
+  direction: requestDirection().notNull(), // 'requested' = player -> team, 'offered' = captain -> player
+  status: requestStatus().notNull().default("PENDING"),
+  createdAt: defaultNow(),
+  updatedAt: autoUpdated(),
+});
 
 // ── Match log & result verification (Epic 9) ───────────────────────────
 //
-// Hard-deleted by the history limit, not soft-deleted: a Match goes when the
+// Hard-deleted by the history limit, not soft-deleted: a match goes when the
 // last participant's log entry is pruned, taking its result rows with it.
 
-model Match {
-  id                   String            @id @default(uuid())
-  bookingContractId    String            @unique
-  bookingContract      BookingContract   @relation(fields: [bookingContractId], references: [id])
-  homeTeamId           String            @unique
-  homeTeam             Team              @relation("MatchHomeTeam", fields: [homeTeamId], references: [id])
-  awayTeamId           String?           @unique // Phase 2 VS matches; null in Phase 1
-  awayTeam             Team?             @relation("MatchAwayTeam", fields: [awayTeamId], references: [id])
-  venueId              String
-  venue                FieldVenue        @relation(fields: [venueId], references: [id])
+export const matches = pgTable(
+  "matches",
+  {
+    id: id(),
+    bookingContractId: uuid()
+      .notNull()
+      .unique()
+      .references(() => bookingContracts.id),
+    homeTeamId: uuid()
+      .notNull()
+      .unique()
+      .references(() => teams.id),
+    awayTeamId: uuid() // Phase 2 VS matches; null in Phase 1
+      .unique()
+      .references(() => teams.id),
+    venueId: uuid()
+      .notNull()
+      .references(() => fieldVenues.id),
 
-  // Snapshots taken when the match is logged, so a card reads the same after renames or deletions
-  kickoffAt            DateTime
-  venueName            String
-  homeTeamName         String?
-  captainName          String
-  format               PlayerFormat
-  averageOverall       Int               // team average; mapped to a Difficulty Ladder tier for display
+    // Snapshots taken when the match is logged, so a card reads the same after renames or deletions
+    kickoffAt: timestamptz().notNull(),
+    venueName: text().notNull(),
+    homeTeamName: text(),
+    captainName: text().notNull(),
+    format: playerFormat().notNull(),
+    averageOverall: integer().notNull(), // team average; mapped to a Difficulty Ladder tier for display
 
-  resultStatus         MatchResultStatus @default(AWAITING_RESULT)
-  resultWindowOpenedAt DateTime          // match end, or the dispute notice for a resubmission
-  resultWindowClosesAt DateTime          // opened + 7 days; per-person next-kickoff cut-offs are checked on submit
-  resultFinalizedAt    DateTime?
-  createdAt            DateTime          @default(now())
-  updatedAt            DateTime          @updatedAt
+    resultStatus: matchResultStatus().notNull().default("AWAITING_RESULT"),
+    resultWindowOpenedAt: timestamptz().notNull(), // match end, or the dispute notice for a resubmission
+    resultWindowClosesAt: timestamptz().notNull(), // opened + 7 days; per-person next-kickoff cut-offs are checked on submit
+    resultFinalizedAt: timestamptz(),
+    createdAt: defaultNow(),
+    updatedAt: autoUpdated(),
+  },
+  (t) => [index("matches_result_deadline_idx").on(t.resultStatus, t.resultWindowClosesAt)], // deadline sweep
+);
 
-  logEntries    MatchLogEntry[]
-  submissions   MatchResultSubmission[]
-  endorsements  Endorsement[]
-  reviews       Review[]
-  notifications Notification[]
+export const matchLogEntries = pgTable(
+  "match_log_entries",
+  {
+    id: id(),
+    matchId: uuid()
+      .notNull()
+      .references(() => matches.id, { onDelete: "cascade" }),
+    playerId: uuid()
+      .notNull()
+      .references(() => users.id),
+    teamId: uuid() // the player's side; Phase 2 H/A compares this with matches.homeTeamId
+      .notNull()
+      .references(() => teams.id),
+    isCaptain: boolean().notNull().default(false), // shows the "C" label
+    pinnedAt: timestamptz(), // pinned entries (max 5) are exempt from the 20-entry limit
+    createdAt: defaultNow(),
+  },
+  (t) => [
+    unique().on(t.matchId, t.playerId),
+    index("match_log_entries_ledger_idx").on(t.playerId, t.pinnedAt, t.createdAt), // ledger read + pruning
+  ],
+);
 
-  @@index([resultStatus, resultWindowClosesAt]) // deadline sweep
-  @@map("matches")
-}
+export const matchResultSubmissions = pgTable(
+  "match_result_submissions",
+  {
+    id: id(),
+    matchId: uuid()
+      .notNull()
+      .references(() => matches.id, { onDelete: "cascade" }),
+    attempt: integer().notNull(), // 1 = submission, 2 = resubmission
+    submittedById: uuid()
+      .notNull()
+      .references(() => users.id),
+    homeScore: integer().notNull(),
+    awayScore: integer().notNull(),
+    voteClosesAt: timestamptz().notNull(), // +24h on attempt 1, +72h on attempt 2
+    createdAt: defaultNow(),
+  },
+  (t) => [
+    unique().on(t.matchId, t.attempt),
+    index("match_result_submissions_vote_close_idx").on(t.voteClosesAt), // vote-close sweep
+  ],
+);
 
-model MatchLogEntry {
-  id        String    @id @default(uuid())
-  matchId   String
-  match     Match     @relation(fields: [matchId], references: [id], onDelete: Cascade)
-  playerId  String
-  player    User      @relation(fields: [playerId], references: [id])
-  teamId    String    // the player's side; Phase 2 H/A compares this with Match.homeTeamId
-  team      Team      @relation(fields: [teamId], references: [id])
-  isCaptain Boolean   @default(false) // shows the "C" label
-  pinnedAt  DateTime? // pinned entries (max 5) are exempt from the 20-entry limit
-  createdAt DateTime  @default(now())
+export const matchResultPlayerStats = pgTable(
+  "match_result_player_stats",
+  {
+    id: id(),
+    submissionId: uuid()
+      .notNull()
+      .references(() => matchResultSubmissions.id, { onDelete: "cascade" }),
+    playerId: uuid()
+      .notNull()
+      .references(() => users.id),
+    goals: integer().notNull().default(0),
+    assists: integer().notNull().default(0),
+    isStarPlayer: boolean().notNull().default(false),
+  },
+  (t) => [unique().on(t.submissionId, t.playerId)],
+);
 
-  @@unique([matchId, playerId])
-  @@index([playerId, pinnedAt, createdAt]) // ledger read + pruning
-  @@map("match_log_entries")
-}
-
-model MatchResultSubmission {
-  id            String   @id @default(uuid())
-  matchId       String
-  match         Match    @relation(fields: [matchId], references: [id], onDelete: Cascade)
-  attempt       Int      // 1 = submission, 2 = resubmission
-  submittedById String
-  submittedBy   User     @relation(fields: [submittedById], references: [id])
-  homeScore     Int
-  awayScore     Int
-  voteClosesAt  DateTime // +24h on attempt 1, +72h on attempt 2
-  createdAt     DateTime @default(now())
-
-  playerStats MatchResultPlayerStat[]
-  votes       MatchResultVote[]
-
-  @@unique([matchId, attempt])
-  @@index([voteClosesAt]) // vote-close sweep
-  @@map("match_result_submissions")
-}
-
-model MatchResultPlayerStat {
-  id           String                @id @default(uuid())
-  submissionId String
-  submission   MatchResultSubmission @relation(fields: [submissionId], references: [id], onDelete: Cascade)
-  playerId     String
-  player       User                  @relation(fields: [playerId], references: [id])
-  goals        Int                   @default(0)
-  assists      Int                   @default(0)
-  isStarPlayer Boolean               @default(false)
-
-  @@unique([submissionId, playerId])
-  @@map("match_result_player_stats")
-}
-
-model MatchResultVote {
-  id           String                @id @default(uuid())
-  submissionId String
-  submission   MatchResultSubmission @relation(fields: [submissionId], references: [id], onDelete: Cascade)
-  voterId      String
-  voter        User                  @relation(fields: [voterId], references: [id])
-  value        VoteValue
-  createdAt    DateTime              @default(now())
-  updatedAt    DateTime              @updatedAt
-
-  @@unique([submissionId, voterId]) // one vote per participant per submission; changeable until close
-  @@map("match_result_votes")
-}
+export const matchResultVotes = pgTable(
+  "match_result_votes",
+  {
+    id: id(),
+    submissionId: uuid()
+      .notNull()
+      .references(() => matchResultSubmissions.id, { onDelete: "cascade" }),
+    voterId: uuid()
+      .notNull()
+      .references(() => users.id),
+    value: voteValue().notNull(),
+    createdAt: defaultNow(),
+    updatedAt: autoUpdated(),
+  },
+  (t) => [unique().on(t.submissionId, t.voterId)], // one vote per participant per submission; changeable until close
+);
 
 // ── Clubs (Epic 7) ─────────────────────────────────────────────────────
 
-model Club {
-  id          String       @id @default(uuid())
-  name        String       @unique           // 3–30 chars, platform-wide unique
-  tag         String       @unique           // 3–5 uppercase letters
-  tagChangedAt DateTime?                     // null = the one allowed tag change is still unused
-  description String?      @db.VarChar(200)
-  ownerId     String
-  owner       User         @relation("ClubOwner", fields: [ownerId], references: [id])
-  privacy     ClubPrivacy  @default(INVITE_ONLY)
-  isDeleted   Boolean      @default(false)
-  deletedAt   DateTime?
-  createdAt   DateTime     @default(now())
-  updatedAt   DateTime     @updatedAt
+export const clubs = pgTable(
+  "clubs",
+  {
+    id: id(),
+    name: text().notNull().unique(), // 3–30 chars, platform-wide unique
+    tag: text().notNull().unique(), // 3–5 uppercase letters
+    tagChangedAt: timestamptz(), // null = the one allowed tag change is still unused
+    description: varchar({ length: 200 }),
+    ownerId: uuid()
+      .notNull()
+      .references(() => users.id),
+    privacy: clubPrivacy().notNull().default("INVITE_ONLY"),
+    ...softDelete(),
+    createdAt: defaultNow(),
+    updatedAt: autoUpdated(),
+  },
+  (t) => [index("clubs_privacy_idx").on(t.privacy)],
+);
 
-  memberships ClubMembership[]
-  invites     ClubInvite[]
-  chatRoom    ChatRoom?        @relation("ClubChatRoom")
+export const clubMemberships = pgTable(
+  "club_memberships",
+  {
+    id: id(),
+    clubId: uuid()
+      .notNull()
+      .references(() => clubs.id),
+    userId: uuid() // unique: one club per player at a time
+      .notNull()
+      .unique()
+      .references(() => users.id),
+    role: clubMemberRole().notNull().default("MEMBER"),
+    joinedAt: defaultNow(),
+  },
+  (t) => [unique().on(t.clubId, t.userId)],
+);
 
-  @@index([privacy])
-  @@map("clubs")
-}
-
-model ClubMembership {
-  id       String         @id @default(uuid())
-  clubId   String
-  club     Club           @relation(fields: [clubId], references: [id])
-  userId   String
-  user     User           @relation(fields: [userId], references: [id])
-  role     ClubMemberRole @default(MEMBER)
-  joinedAt DateTime       @default(now())
-
-  @@unique([clubId, userId])
-  @@unique([userId])                       // one club per player at a time
-  @@map("club_memberships")
-}
-
-model ClubInvite {
-  id        String              @id @default(uuid())
-  clubId    String
-  club      Club                @relation(fields: [clubId], references: [id])
-  inviterId String
-  inviter   User                @relation("ClubInviteSender", fields: [inviterId], references: [id])
-  inviteeId String
-  invitee   User                @relation("ClubInviteRecipient", fields: [inviteeId], references: [id])
-  direction ClubInviteDirection
-  status    ClubInviteStatus    @default(PENDING)
-  expiresAt DateTime            // 48h from createdAt; a sweep job marks EXPIRED
-  createdAt DateTime            @default(now())
-  updatedAt DateTime            @updatedAt
-
-  notifications Notification[]
-
-  @@unique([clubId, inviteeId, direction]) // one pending invite per direction per target
-  @@index([status, expiresAt])             // expiry sweep query
-  @@map("club_invites")
-}
+export const clubInvites = pgTable(
+  "club_invites",
+  {
+    id: id(),
+    clubId: uuid()
+      .notNull()
+      .references(() => clubs.id),
+    inviterId: uuid()
+      .notNull()
+      .references(() => users.id),
+    inviteeId: uuid()
+      .notNull()
+      .references(() => users.id),
+    direction: clubInviteDirection().notNull(),
+    status: clubInviteStatus().notNull().default("PENDING"),
+    expiresAt: timestamptz().notNull(), // 48h from createdAt; a sweep job marks EXPIRED
+    createdAt: defaultNow(),
+    updatedAt: autoUpdated(),
+  },
+  (t) => [
+    unique().on(t.clubId, t.inviteeId, t.direction), // one pending invite per direction per target
+    index("club_invites_expiry_idx").on(t.status, t.expiresAt), // expiry sweep query
+  ],
+);
 
 // ── Messaging & Chat (Epic 8) ───────────────────────────────────────────
 
-model ChatRoom {
-  id        String       @id @default(uuid())
-  type      ChatRoomType
-  clubId    String?      @unique               // set when type = CLUB; ties 1:1 to Club
-  club      Club?        @relation("ClubChatRoom", fields: [clubId], references: [id])
-  name      String?                            // display name, used for CLUB rooms
-  createdAt DateTime     @default(now())
+export const chatRooms = pgTable("chat_rooms", {
+  id: id(),
+  type: chatRoomType().notNull(),
+  clubId: uuid() // set when type = CLUB; ties 1:1 to a club
+    .unique()
+    .references(() => clubs.id),
+  name: text(), // display name, used for CLUB rooms
+  createdAt: defaultNow(),
+});
 
-  messages      ChatMessage[]
-  members       ChatRoomMember[]
-  notifications Notification[]
+export const chatRoomMembers = pgTable(
+  "chat_room_members",
+  {
+    id: id(),
+    roomId: uuid()
+      .notNull()
+      .references(() => chatRooms.id),
+    userId: uuid()
+      .notNull()
+      .references(() => users.id),
+    permission: chatSenderPermission().notNull().default("FULL"),
+    joinedAt: defaultNow(),
+    lastReadAt: timestamptz(),
+  },
+  (t) => [unique().on(t.roomId, t.userId)],
+);
 
-  @@map("chat_rooms")
-}
-
-model ChatRoomMember {
-  id          String               @id @default(uuid())
-  roomId      String
-  room        ChatRoom             @relation(fields: [roomId], references: [id])
-  userId      String
-  user        User                 @relation(fields: [userId], references: [id])
-  permission  ChatSenderPermission @default(FULL)
-  joinedAt    DateTime             @default(now())
-  lastReadAt  DateTime?
-
-  @@unique([roomId, userId])
-  @@map("chat_room_members")
-}
-
-model ChatMessage {
-  id                String    @id @default(uuid())
-  roomId            String
-  room              ChatRoom  @relation(fields: [roomId], references: [id])
-  senderId          String
-  sender            User      @relation("ChatMessageSender", fields: [senderId], references: [id])
-  onBehalfOfClubId  String?   // set when Club Admin sends DM "as club"; display-only
-  content           String    @db.VarChar(500)
-  isDeleted         Boolean   @default(false)
-  deletedAt         DateTime?
-  deletedById       String?   // admin or room owner who removed the message
-  createdAt         DateTime  @default(now())
-
-  @@index([roomId, createdAt])   // primary read path: latest N messages per room
-  @@map("chat_messages")
-}
+export const chatMessages = pgTable(
+  "chat_messages",
+  {
+    id: id(),
+    roomId: uuid()
+      .notNull()
+      .references(() => chatRooms.id),
+    senderId: uuid()
+      .notNull()
+      .references(() => users.id),
+    onBehalfOfClubId: uuid(), // set when Club Admin sends DM "as club"; display-only
+    content: varchar({ length: 500 }).notNull(),
+    ...softDelete(),
+    deletedById: uuid(), // admin or room owner who removed the message
+    createdAt: defaultNow(),
+  },
+  (t) => [index("chat_messages_room_created_idx").on(t.roomId, t.createdAt)], // primary read path: latest N messages per room
+);
 
 // ── Admin & notifications ───────────────────────────────────────────────
 
-model AdminAlert {
-  id                String            @id @default(uuid())
-  type              AdminAlertType
-  status            AdminAlertStatus  @default(OPEN)
-  subjectUserId     String
-  subjectUser       User              @relation("AlertSubject", fields: [subjectUserId], references: [id])
-  relatedContractId String?
-  relatedContract   BookingContract?  @relation(fields: [relatedContractId], references: [id])
-  details           String
-  resolvedAt        DateTime?
-  resolvedByAdminId String?
-  resolvedByAdmin   User?             @relation("AlertResolver", fields: [resolvedByAdminId], references: [id])
-  isDeleted         Boolean           @default(false)
-  deletedAt         DateTime?
-  createdAt         DateTime          @default(now())
-  updatedAt         DateTime          @updatedAt
+export const adminAlerts = pgTable(
+  "admin_alerts",
+  {
+    id: id(),
+    type: adminAlertType().notNull(),
+    status: adminAlertStatus().notNull().default("OPEN"),
+    subjectUserId: uuid()
+      .notNull()
+      .references(() => users.id),
+    relatedContractId: uuid().references(() => bookingContracts.id),
+    details: text().notNull(),
+    resolvedAt: timestamptz(),
+    resolvedByAdminId: uuid().references(() => users.id),
+    ...softDelete(),
+    createdAt: defaultNow(),
+    updatedAt: autoUpdated(),
+  },
+  (t) => [index("admin_alerts_status_idx").on(t.status)],
+);
 
-  @@index([status])
-  @@map("admin_alerts")
-}
-
-model Notification {
-  id                String            @id @default(uuid())
-  userId            String
-  user              User              @relation(fields: [userId], references: [id])
-  type              NotificationType
-  message           String
-  relatedContractId   String?
-  relatedContract     BookingContract?  @relation(fields: [relatedContractId], references: [id])
-  // One of these is set depending on `type`. SetNull because club invites and
-  // matches are hard-deleted by design and a notification must not block that.
-  relatedTeamId       String?
-  relatedTeam         Team?             @relation(fields: [relatedTeamId], references: [id], onDelete: SetNull)
-  relatedMatchId      String?
-  relatedMatch        Match?            @relation(fields: [relatedMatchId], references: [id], onDelete: SetNull)
-  relatedClubInviteId String?
-  relatedClubInvite   ClubInvite?       @relation(fields: [relatedClubInviteId], references: [id], onDelete: SetNull)
-  relatedChatRoomId   String?
-  relatedChatRoom     ChatRoom?         @relation(fields: [relatedChatRoomId], references: [id], onDelete: SetNull)
-  read                Boolean           @default(false)
-  isDeleted         Boolean           @default(false)
-  deletedAt         DateTime?
-  createdAt         DateTime          @default(now())
-  updatedAt         DateTime          @updatedAt
-
-  @@index([userId, read])
-  @@map("notifications")
-}
+export const notifications = pgTable(
+  "notifications",
+  {
+    id: id(),
+    userId: uuid()
+      .notNull()
+      .references(() => users.id),
+    type: notificationType().notNull(),
+    message: text().notNull(),
+    relatedContractId: uuid().references(() => bookingContracts.id),
+    // One of these is set depending on `type`. "set null" because club invites and
+    // matches are hard-deleted by design and a notification must not block that.
+    relatedTeamId: uuid().references(() => teams.id, { onDelete: "set null" }),
+    relatedMatchId: uuid().references(() => matches.id, { onDelete: "set null" }),
+    relatedClubInviteId: uuid().references(() => clubInvites.id, { onDelete: "set null" }),
+    relatedChatRoomId: uuid().references(() => chatRooms.id, { onDelete: "set null" }),
+    read: boolean().notNull().default(false),
+    ...softDelete(),
+    createdAt: defaultNow(),
+    updatedAt: autoUpdated(),
+  },
+  (t) => [index("notifications_user_read_idx").on(t.userId, t.read)],
+);
 
 // ── Auth support tables (custom JWT flow — no third-party auth library) ──
 
-model EmailVerificationToken {
-  id        String   @id @default(uuid())
-  userId    String
-  user      User     @relation(fields: [userId], references: [id])
-  token     String   @unique
-  expiresAt DateTime
-  createdAt DateTime @default(now())
+export const emailVerificationTokens = pgTable("email_verification_tokens", {
+  id: id(),
+  userId: uuid()
+    .notNull()
+    .references(() => users.id),
+  token: text().notNull().unique(),
+  expiresAt: timestamptz().notNull(),
+  createdAt: defaultNow(),
+});
 
-  @@map("email_verification_tokens")
-}
-
-model PasswordResetToken {
-  id        String    @id @default(uuid())
-  userId    String
-  user      User      @relation(fields: [userId], references: [id])
-  token     String    @unique
-  expiresAt DateTime
-  usedAt    DateTime?
-  createdAt DateTime  @default(now())
-
-  @@map("password_reset_tokens")
-}
+export const passwordResetTokens = pgTable("password_reset_tokens", {
+  id: id(),
+  userId: uuid()
+    .notNull()
+    .references(() => users.id),
+  token: text().notNull().unique(),
+  expiresAt: timestamptz().notNull(),
+  usedAt: timestamptz(),
+  createdAt: defaultNow(),
+});
 
 // ── Public forms (§5.2) ─────────────────────────────────────────────────
 //
 // Append-only records — no soft delete, same reasoning as the audit rows.
 
-model ContactMessage {
-  id        String   @id @default(uuid())
-  name      String
-  email     String
-  message   String
-  createdAt DateTime @default(now())
+export const contactMessages = pgTable(
+  "contact_messages",
+  {
+    id: id(),
+    name: text().notNull(),
+    email: text().notNull(),
+    message: text().notNull(),
+    createdAt: defaultNow(),
+  },
+  (t) => [index("contact_messages_created_idx").on(t.createdAt)],
+);
 
-  @@index([createdAt])
-  @@map("contact_messages")
-}
-
-model NewsletterSubscriber {
-  id        String   @id @default(uuid())
-  email     String   @unique // a repeat sign-up is a no-op
-  createdAt DateTime @default(now())
-
-  @@map("newsletter_subscribers")
-}
+export const newsletterSubscribers = pgTable("newsletter_subscribers", {
+  id: id(),
+  email: text().notNull().unique(), // a repeat sign-up is a no-op
+  createdAt: defaultNow(),
+});
 
 // ═══════════════════════════════════════════════════════════════════════
-//  EXTENSION MODELS  —  Phase 2 / 3
+//  EXTENSION TABLES  —  Phase 2 / 3
 //  Everything above is the core (Phase 1) schema. Everything below exists to
 //  make the system operationally correct under retries, restarts, and
-//  concurrent load. Prisma does not care about declaration order, so these
-//  are grouped here rather than interleaved above.
+//  concurrent load. Foreign keys resolve lazily (`.references(() => …)`), so
+//  declaration order does not matter and these are grouped here rather than
+//  interleaved above.
 // ═══════════════════════════════════════════════════════════════════════
 
-enum OutboxStatus {
-  PENDING
-  PUBLISHED
-  FAILED
-}
+export const outboxStatus = pgEnum("outbox_status", ["PENDING", "PUBLISHED", "FAILED"]);
 
-enum WebhookEventType {
-  BOOKING_CONFIRMED
-  BOOKING_CANCELLED
-  REFUND_COMPLETED
-  SLOT_RELEASED
-}
+export const webhookEventType = pgEnum("webhook_event_type", [
+  "BOOKING_CONFIRMED",
+  "BOOKING_CANCELLED",
+  "REFUND_COMPLETED",
+  "SLOT_RELEASED",
+]);
 
-enum WebhookDeliveryStatus {
-  PENDING
-  DELIVERED
-  FAILED
-  EXHAUSTED
-}
+export const webhookDeliveryStatus = pgEnum("webhook_delivery_status", [
+  "PENDING",
+  "DELIVERED",
+  "FAILED",
+  "EXHAUSTED",
+]);
 
-enum OAuthProvider {
-  GOOGLE
-}
+export const oauthProvider = pgEnum("oauth_provider", ["GOOGLE"]);
 
 // ── Refresh token rotation with reuse detection (§4) ─────
 //
@@ -2053,45 +2116,53 @@ enum OAuthProvider {
 // one login: presenting an already-rotated token proves theft, so the whole
 // family is revoked at once rather than just the replayed token.
 
-model RefreshToken {
-  id         String    @id @default(uuid())
-  userId     String
-  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
-  tokenHash  String    @unique          // SHA-256 of the token
-  familyId   String                     // rotation lineage from one login
-  expiresAt  DateTime
-  rotatedAt  DateTime?                  // non-null once used; replay => theft
-  revokedAt  DateTime?
-  userAgent  String?
-  ipAddress  String?
-  createdAt  DateTime  @default(now())
-
-  @@index([userId])
-  @@index([familyId])
-  @@index([expiresAt])                  // supports the cleanup sweep
-  @@map("refresh_tokens")
-}
+export const refreshTokens = pgTable(
+  "refresh_tokens",
+  {
+    id: id(),
+    userId: uuid()
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    tokenHash: text().notNull().unique(), // SHA-256 of the token
+    familyId: uuid().notNull(), // rotation lineage from one login
+    expiresAt: timestamptz().notNull(),
+    rotatedAt: timestamptz(), // non-null once used; replay => theft
+    revokedAt: timestamptz(),
+    userAgent: text(),
+    ipAddress: text(),
+    createdAt: defaultNow(),
+  },
+  (t) => [
+    index("refresh_tokens_user_idx").on(t.userId),
+    index("refresh_tokens_family_idx").on(t.familyId),
+    index("refresh_tokens_expires_idx").on(t.expiresAt), // supports the cleanup sweep
+  ],
+);
 
 // ── OAuth identity linking (§4 Epic 1) ──────────────────────────────────
 //
-// A separate table rather than columns on User, because one account may
+// A separate table rather than columns on users, because one account may
 // eventually link several providers. The compound unique is what makes
 // "sign in with Google using an email that already exists" LINK to the
 // existing user instead of creating a duplicate.
 
-model OAuthAccount {
-  id                String        @id @default(uuid())
-  userId            String
-  user              User          @relation(fields: [userId], references: [id], onDelete: Cascade)
-  provider          OAuthProvider
-  providerAccountId String
-  createdAt         DateTime      @default(now())
-  updatedAt         DateTime      @updatedAt
-
-  @@unique([provider, providerAccountId])
-  @@index([userId])
-  @@map("oauth_accounts")
-}
+export const oauthAccounts = pgTable(
+  "oauth_accounts",
+  {
+    id: id(),
+    userId: uuid()
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    provider: oauthProvider().notNull(),
+    providerAccountId: text().notNull(),
+    createdAt: defaultNow(),
+    updatedAt: autoUpdated(),
+  },
+  (t) => [
+    unique().on(t.provider, t.providerAccountId),
+    index("oauth_accounts_user_idx").on(t.userId),
+  ],
+);
 
 // ── Transactional outbox (§6.3) ─────────────────────────────────────────
 //
@@ -2100,22 +2171,25 @@ model OAuthAccount {
 // published. A relay job polls PENDING rows and publishes to Redis Streams.
 // Delivery is at-least-once; consumers are idempotent to compensate.
 
-model OutboxEvent {
-  id            String       @id @default(uuid())
-  eventType     String                        // e.g. "booking.confirmed"
-  aggregateType String                        // e.g. "BookingContract"
-  aggregateId   String
-  payload       Json
-  status        OutboxStatus @default(PENDING)
-  attempts      Int          @default(0)
-  lastError     String?
-  publishedAt   DateTime?
-  createdAt     DateTime     @default(now())
-
-  @@index([status, createdAt])                // the relay's polling query
-  @@index([aggregateType, aggregateId])
-  @@map("outbox_events")
-}
+export const outboxEvents = pgTable(
+  "outbox_events",
+  {
+    id: id(),
+    eventType: text().notNull(), // e.g. "booking.confirmed"
+    aggregateType: text().notNull(), // e.g. "BookingContract"
+    aggregateId: text().notNull(),
+    payload: jsonb().notNull(),
+    status: outboxStatus().notNull().default("PENDING"),
+    attempts: integer().notNull().default(0),
+    lastError: text(),
+    publishedAt: timestamptz(),
+    createdAt: defaultNow(),
+  },
+  (t) => [
+    index("outbox_events_status_created_idx").on(t.status, t.createdAt), // the relay's polling query
+    index("outbox_events_aggregate_idx").on(t.aggregateType, t.aggregateId),
+  ],
+);
 
 // ── Inbound idempotency (§6.3) ──────────────────────────────────────────
 //
@@ -2124,78 +2198,181 @@ model OutboxEvent {
 // whole thing back rather than double-confirming a booking. The stored
 // response is replayed so the retry still sees 200 and stops retrying.
 
-model IdempotencyKey {
-  id             String   @id @default(uuid())
-  key            String   @unique          // e.g. "sslcz:{tran_id}:{status}"
-  scope          String                    // "payment_ipn" | "refund" | ...
-  responseStatus Int
-  responseBody   Json
-  createdAt      DateTime @default(now())
-  expiresAt      DateTime                  // pruned by a scheduled job
-
-  @@index([expiresAt])
-  @@map("idempotency_keys")
-}
+export const idempotencyKeys = pgTable(
+  "idempotency_keys",
+  {
+    id: id(),
+    key: text().notNull().unique(), // e.g. "sslcz:{tran_id}:{status}"
+    scope: text().notNull(), // "payment_ipn" | "refund" | ...
+    responseStatus: integer().notNull(),
+    responseBody: jsonb().notNull(),
+    createdAt: defaultNow(),
+    expiresAt: timestamptz().notNull(), // pruned by a scheduled job
+  },
+  (t) => [index("idempotency_keys_expires_idx").on(t.expiresAt)],
+);
 
 // ── Outbound webhooks (§4 Epic 6) ───────────────────────────────────────
 
-model WebhookSubscription {
-  id             String             @id @default(uuid())
-  ownerId        String
-  owner          User               @relation(fields: [ownerId], references: [id])
-  url            String
-  secret         String                              // HMAC-SHA256 signing key
-  events         WebhookEventType[]
-  isActive       Boolean            @default(true)
-  failureStreak  Int                @default(0)      // auto-disables at threshold
-  lastSuccessAt  DateTime?
-  isDeleted      Boolean            @default(false)
-  deletedAt      DateTime?
-  createdAt      DateTime           @default(now())
-  updatedAt      DateTime           @updatedAt
+export const webhookSubscriptions = pgTable(
+  "webhook_subscriptions",
+  {
+    id: id(),
+    ownerId: uuid()
+      .notNull()
+      .references(() => users.id),
+    url: text().notNull(),
+    secret: text().notNull(), // HMAC-SHA256 signing key
+    events: webhookEventType().array().notNull(),
+    isActive: boolean().notNull().default(true),
+    failureStreak: integer().notNull().default(0), // auto-disables at threshold
+    lastSuccessAt: timestamptz(),
+    ...softDelete(),
+    createdAt: defaultNow(),
+    updatedAt: autoUpdated(),
+  },
+  (t) => [index("webhook_subscriptions_owner_idx").on(t.ownerId)],
+);
 
-  deliveries WebhookDelivery[]
+export const webhookDeliveries = pgTable(
+  "webhook_deliveries",
+  {
+    id: id(),
+    subscriptionId: uuid()
+      .notNull()
+      .references(() => webhookSubscriptions.id, { onDelete: "cascade" }),
+    eventType: webhookEventType().notNull(),
+    payload: jsonb().notNull(),
+    status: webhookDeliveryStatus().notNull().default("PENDING"),
+    attempts: integer().notNull().default(0),
+    responseStatus: integer(),
+    responseBody: text(), // truncated excerpt
+    durationMs: integer(),
+    nextRetryAt: timestamptz(),
+    deliveredAt: timestamptz(),
+    createdAt: defaultNow(),
+  },
+  (t) => [
+    index("webhook_deliveries_subscription_created_idx").on(t.subscriptionId, t.createdAt),
+    index("webhook_deliveries_retry_idx").on(t.status, t.nextRetryAt), // retry scheduler query
+  ],
+);
 
-  @@index([ownerId])
-  @@map("webhook_subscriptions")
-}
+// ── Row types ───────────────────────────────────────────────────────────
+// The entity names the rest of this document uses: `bookingContracts` is the
+// table, `BookingContract` is its row, so `BookingContract.status` is that column.
 
-model WebhookDelivery {
-  id             String                @id @default(uuid())
-  subscriptionId String
-  subscription   WebhookSubscription   @relation(fields: [subscriptionId], references: [id], onDelete: Cascade)
-  eventType      WebhookEventType
-  payload        Json
-  status         WebhookDeliveryStatus @default(PENDING)
-  attempts       Int                   @default(0)
-  responseStatus Int?
-  responseBody   String?                                // truncated excerpt
-  durationMs     Int?
-  nextRetryAt    DateTime?
-  deliveredAt    DateTime?
-  createdAt      DateTime              @default(now())
+export type User = typeof users.$inferSelect;
+export type PlayerProfile = typeof playerProfiles.$inferSelect;
+export type PlayerAttribute = typeof playerAttributes.$inferSelect;
+export type Endorsement = typeof endorsements.$inferSelect;
+export type EndorsementScore = typeof endorsementScores.$inferSelect;
+export type Trait = typeof traits.$inferSelect;
+export type EndorsementTrait = typeof endorsementTraits.$inferSelect;
+export type PositionWeight = typeof positionWeights.$inferSelect;
+export type RatingSettings = typeof ratingSettings.$inferSelect;
+export type FieldVenue = typeof fieldVenues.$inferSelect;
+export type VenueOpeningWindow = typeof venueOpeningWindows.$inferSelect;
+export type VenuePriceBand = typeof venuePriceBands.$inferSelect;
+export type VenuePriceRule = typeof venuePriceRules.$inferSelect;
+export type VenueClosure = typeof venueClosures.$inferSelect;
+export type SlotConfiguration = typeof slotConfigurations.$inferSelect;
+export type BookingContract = typeof bookingContracts.$inferSelect;
+export type Review = typeof reviews.$inferSelect;
+export type Team = typeof teams.$inferSelect;
+export type TeamMembership = typeof teamMemberships.$inferSelect;
+export type TeamJoinRequest = typeof teamJoinRequests.$inferSelect;
+export type Match = typeof matches.$inferSelect;
+export type MatchLogEntry = typeof matchLogEntries.$inferSelect;
+export type MatchResultSubmission = typeof matchResultSubmissions.$inferSelect;
+export type MatchResultPlayerStat = typeof matchResultPlayerStats.$inferSelect;
+export type MatchResultVote = typeof matchResultVotes.$inferSelect;
+export type Club = typeof clubs.$inferSelect;
+export type ClubMembership = typeof clubMemberships.$inferSelect;
+export type ClubInvite = typeof clubInvites.$inferSelect;
+export type ChatRoom = typeof chatRooms.$inferSelect;
+export type ChatRoomMember = typeof chatRoomMembers.$inferSelect;
+export type ChatMessage = typeof chatMessages.$inferSelect;
+export type AdminAlert = typeof adminAlerts.$inferSelect;
+export type Notification = typeof notifications.$inferSelect;
+export type EmailVerificationToken = typeof emailVerificationTokens.$inferSelect;
+export type PasswordResetToken = typeof passwordResetTokens.$inferSelect;
+export type ContactMessage = typeof contactMessages.$inferSelect;
+export type NewsletterSubscriber = typeof newsletterSubscribers.$inferSelect;
+export type RefreshToken = typeof refreshTokens.$inferSelect;
+export type OAuthAccount = typeof oauthAccounts.$inferSelect;
+export type OutboxEvent = typeof outboxEvents.$inferSelect;
+export type IdempotencyKey = typeof idempotencyKeys.$inferSelect;
+export type WebhookSubscription = typeof webhookSubscriptions.$inferSelect;
+export type WebhookDelivery = typeof webhookDeliveries.$inferSelect;
+```
 
-  @@index([subscriptionId, createdAt])
-  @@index([status, nextRetryAt])                        // retry scheduler query
-  @@map("webhook_deliveries")
-}
+The foreign keys above are the database's relations. Drizzle's relational query API (`db.query.bookingContracts.findFirst({ with: { slot: true, team: true } })`) also needs them declared for the type system, in `packages/db/src/relations.ts` — one `relations()` block per table, mirroring its foreign keys. Where two foreign keys join the same pair of tables, `relationName` tells them apart: `endorsements` → `users` (subject, endorser), `clubInvites` → `users` (inviter, invitee), `adminAlerts` → `users` (subject, resolver), and `matches` → `teams` (home, away).
+
+```ts
+// packages/db/src/relations.ts (excerpt)
+
+import { relations } from "drizzle-orm";
+import {
+  bookingContracts,
+  endorsements,
+  endorsementScores,
+  endorsementTraits,
+  matches,
+  slotConfigurations,
+  teams,
+  users,
+} from "./schema";
+
+export const bookingContractsRelations = relations(bookingContracts, ({ one }) => ({
+  slot: one(slotConfigurations, {
+    fields: [bookingContracts.slotId],
+    references: [slotConfigurations.id],
+  }),
+  booker: one(users, { fields: [bookingContracts.bookerId], references: [users.id] }),
+  team: one(teams), // the foreign key lives on teams.bookingContractId
+  match: one(matches),
+}));
+
+export const endorsementsRelations = relations(endorsements, ({ one, many }) => ({
+  subject: one(users, {
+    fields: [endorsements.subjectId],
+    references: [users.id],
+    relationName: "endorsementSubject",
+  }),
+  endorser: one(users, {
+    fields: [endorsements.endorserId],
+    references: [users.id],
+    relationName: "endorsementAuthor",
+  }),
+  match: one(matches, { fields: [endorsements.matchId], references: [matches.id] }),
+  scores: many(endorsementScores),
+  traits: many(endorsementTraits),
+}));
+
+export const usersRelations = relations(users, ({ many }) => ({
+  bookings: many(bookingContracts),
+  endorsementsReceived: many(endorsements, { relationName: "endorsementSubject" }),
+  endorsementsGiven: many(endorsements, { relationName: "endorsementAuthor" }),
+  // …one entry per foreign key that points at users
+}));
 ```
 
 ### 10.1 Schema Notes
 
-- **One club per player** — enforced by `@@unique([userId])` on `ClubMembership`. Prisma's unique constraint fires before the application layer can create a second membership. Attempting to join a second club returns a `409`.
+- **One club per player** — enforced by the unique constraint on `clubMemberships.userId`. Postgres rejects a second membership insert with a unique violation (`23505`) whatever the application layer checked first, and the API maps that to `409`.
 - **Chat room bootstrap** — when a Club is created, the service layer creates a `ChatRoom` row (type `CLUB`, `clubId` set) and a `ChatRoomMember` row for the owner in the same transaction. The global room is a single seeded row (type `GLOBAL`, `clubId` null), created once in the seed script, never re-created.
 - **DM room identity** — a Direct Message room (type `DIRECT`) is created on the first message between two users. Before creation, the service checks for an existing `DIRECT` room where both user IDs appear in `ChatRoomMember`. If found, it reuses it; if not, it creates one with both members. This prevents duplicate DM threads.
-- **Global room 200-message hard-delete** — enforced in `ChatService.postGlobal()`: after inserting the new message, a second statement `DELETE FROM chat_messages WHERE "roomId" = $globalRoomId AND id NOT IN (SELECT id FROM chat_messages WHERE "roomId" = $globalRoomId ORDER BY "createdAt" DESC LIMIT 200)` runs in the same transaction. Prisma raw query used because the Prisma DSL cannot express this conditional delete in one round-trip. Same logic applies to club rooms (`ChatService.postClub()`).
-- **Club invite uniqueness** — `@@unique([clubId, inviteeId, direction])` prevents a club from sending a second pending invite to the same player, or a player from submitting a second join request to the same club.
-- **Stripe fields** — `stripePaymentIntentId` is `String?` and only populated for `paymentGateway = STRIPE`. SSLCommerz contracts leave it null. Both fields co-exist on `BookingContract` rather than using a polymorphic table, because the contract model is already the single source of truth for a booking's financial state and a join would add a round-trip on every read.
-- **Currency** — all `amount` and price fields are integer BDT. No floats near money, and no minor unit in storage. Gateway amounts are converted only at the adapter boundary: SSLCommerz receives a decimal string (`amount.toFixed(2)`, e.g. `"500.00"`) and Stripe receives integer paisa (`amount * 100`, e.g. `50000`). On the way back, webhook/IPN amounts are converted to integer BDT (`Math.round(Number(total_amount))` for SSLCommerz, `amount_received / 100` for Stripe) and compared against `BookingContract.amount` before confirming. Refund amounts follow the same conversion. `currency` is retained on `BookingContract` for forward-compatibility but is not user-selectable.
-- **Timezone** — every timestamp is `timestamptz` stored in UTC. The only `"HH:MM"` fields left are the schedule's opening windows, price bands, and special prices, which are Asia/Dhaka (UTC+6) wall-clock times; the generator turns them into real `startsAt`/`endsAt` instants. `slotDate` and `TeamMembership.matchDate` are Dhaka business days. The 2-hour late-pull-out, 10-minute hold-window, and Epic 9 result-window checks compare stored instants against server UTC `now()`, never client local time — a device with a wrong clock must not be able to dodge a cancellation penalty.
-- **Raw SQL uses quoted camelCase column names.** `@@map` renames tables only; fields keep their Prisma names as column names, so raw SQL writes `"slotId"` and `"createdAt"`, never `slot_id`.
-- **The partial unique indexes are not in this file.** Prisma's DSL cannot express "unique, but only for rows matching a condition", so three ship as hand-written SQL: create the migration with `prisma migrate dev --create-only`, paste these lines into its `migration.sql`, then apply it.
+- **Global room 200-message hard-delete** — enforced in `ChatService.postGlobal()`: after inserting the new message, a second statement `DELETE FROM chat_messages WHERE "roomId" = $globalRoomId AND id NOT IN (SELECT id FROM chat_messages WHERE "roomId" = $globalRoomId ORDER BY "createdAt" DESC LIMIT 200)` runs in the same transaction. Drizzle's builder expresses it in one round-trip — `tx.delete(chatMessages).where(and(eq(chatMessages.roomId, roomId), notInArray(chatMessages.id, newest200)))`, where `newest200` is the `select … orderBy(desc(createdAt)).limit(200)` subquery. Same logic applies to club rooms (`ChatService.postClub()`).
+- **Club invite uniqueness** — `unique().on(t.clubId, t.inviteeId, t.direction)` prevents a club from sending a second pending invite to the same player, or a player from submitting a second join request to the same club.
+- **Stripe fields** — `stripePaymentIntentId` is a nullable `text` column, only populated for `paymentGateway = STRIPE`. SSLCommerz contracts leave it null. Both fields co-exist on `BookingContract` rather than using a polymorphic table, because the contract model is already the single source of truth for a booking's financial state and a join would add a round-trip on every read.
+- **Currency** — all `amount` and price fields are integer BDT. No floats near money, and no minor unit in storage. Gateways are only ever sent `onlineAmount` — the deposit or the full price (§6.6). Amounts are converted only at the adapter boundary: SSLCommerz receives a decimal string (`amount.toFixed(2)`, e.g. `"500.00"`) and Stripe receives integer paisa (`amount * 100`, e.g. `50000`). On the way back, webhook/IPN amounts are converted to integer BDT (`Math.round(Number(total_amount))` for SSLCommerz, `amount_received / 100` for Stripe) and compared against `BookingContract.onlineAmount` before confirming. Refund amounts follow the same conversion. `currency` is retained on `BookingContract` for forward-compatibility but is not user-selectable.
+- **Timezone** — every timestamp is `timestamptz` stored in UTC (the `timestamptz()` helper, so no column can opt out by accident). The only `"HH:MM"` fields left are the schedule's opening windows, price bands, and special prices, which are Asia/Dhaka (UTC+6) wall-clock times; the generator turns them into real `startsAt`/`endsAt` instants. `slotDate` and `TeamMembership.matchDate` are Dhaka business days. The 2-hour late-pull-out, 15-minute hold-window, and Epic 9 result-window checks compare stored instants against server UTC `now()`, never client local time — a device with a wrong clock must not be able to dodge a cancellation penalty.
+- **Raw SQL uses quoted camelCase column names.** `pgTable("booking_contracts", …)` names the table in snake_case, but each column takes its TS key as its name (the client is created without `casing: "snake_case"`), so raw SQL writes `"slotId"` and `"createdAt"`, never `slot_id`.
+- **The partial unique indexes live in the schema.** Drizzle expresses "unique, but only for rows matching a condition" directly — ``uniqueIndex(…).on(…).where(sql`…`)`` — so `drizzle-kit generate` writes all three into the migration like any other index, with no hand-edited SQL. In SQL:
 
   ```sql
-  CREATE UNIQUE INDEX booking_active_slot  ON booking_contracts   ("slotId")               WHERE status IN ('HELD','CONFIRMED');
+  CREATE UNIQUE INDEX booking_active_slot  ON booking_contracts   ("slotId")               WHERE status IN ('HELD','AWAITING_APPROVAL','CONFIRMED');
   CREATE UNIQUE INDEX one_match_per_day    ON team_memberships    ("playerId", "matchDate") WHERE role <> 'CAPTAIN';
   CREATE UNIQUE INDEX live_slot_start_time ON slot_configurations ("fieldId", "startsAt")   WHERE "isDeleted" = false;
   ```
@@ -2204,16 +2381,16 @@ model WebhookDelivery {
   - `one_match_per_day` — catches two captains accepting the same player in the same second (Epic 2). Captains are excluded so a booker can still book more than one slot in a day.
   - `live_slot_start_time` — the daily slot job can run twice without duplicating slots, while a soft-deleted old slot does not block recreating that time after a schedule edit. The generator also skips any new slot that would overlap a held, booked, or hand-edited slot (Epic 3).
 
-- **Soft delete is enforced by a Prisma client extension**, not by remembering `where: { isDeleted: false }` at every call site. `PrismaService` installs a `$extends` query override that injects the filter on soft-deletable models and rewrites `delete` into `update`. Admin restore flows opt out explicitly, which makes every bypass greppable.
-- **Review eligibility** — reviews are for venues only; feedback on players is an `Endorsement` (Epic 10). A player can review a venue while they have a match there in their history (Epic 9, Rate the turf). `@@unique([authorId, venueId])` keeps it to one review per player per venue: editing updates that row, and writing again after deleting restores it rather than creating a second one.
+- **Soft delete is enforced by one repository layer**, not by remembering `isDeleted = false` at every call site. Drizzle has no query middleware, so `apps/api` reads and deletes soft-deletable tables only through a `SoftDeleteRepository` that adds `eq(table.isDeleted, false)` to every query and turns `delete` into an update of `isDeleted`/`deletedAt`. Admin restore flows call its explicit `withDeleted()` variants, which makes every bypass greppable.
+- **Review eligibility** — reviews are for venues only; feedback on players is an `Endorsement` (Epic 10). A player can review a venue while they have a match there in their history (Epic 9, Rate the turf). `unique().on(t.authorId, t.venueId)` keeps it to one review per player per venue: editing updates that row, and writing again after deleting restores it rather than creating a second one.
 - **One team per booking** — `Team.bookingContractId` is unique. The team and its `CAPTAIN` membership are created in the same transaction that confirms the booking. A booking's slot never changes, so `Team.slotId`/`fieldId` and `TeamMembership.matchDate` are safe copies.
 - **Match-log pruning** — removing a player's oldest unpinned `MatchLogEntry` never touches their `PlayerProfile` counters. When a `Match` has no entries left it is hard-deleted with its submissions, stats, and votes (cascade); endorsements, reviews, and notifications that pointed at it keep their rows with `matchId` set to null.
 - **Stored ratings** — `PlayerAttribute.value` and `PlayerProfile.overallRating` are stored results of the Epic 10 calculation, refreshed when an endorsement is added or removed, when an admin changes rating settings, and by the daily 2-year sweep. Ratings per position are computed on read from those values and the `PositionWeight` rows.
-- **Notification targets** — `relatedTeamId`, `relatedMatchId`, `relatedClubInviteId`, and `relatedChatRoomId` use `onDelete: SetNull`, because club invites and matches are hard-deleted by design and a notification must not block that.
+- **Notification targets** — `relatedTeamId`, `relatedMatchId`, `relatedClubInviteId`, and `relatedChatRoomId` use `onDelete: "set null"`, because club invites and matches are hard-deleted by design and a notification must not block that.
 
 ### 10.2 Shared Contracts — `packages/contracts`
 
-This package replaces the old hand-maintained `lib/api-types.ts`. That file had to be updated by hand every time the Prisma schema changed, which means it was one distracted afternoon away from lying.
+This package replaces the old hand-maintained `lib/api-types.ts`. That file had to be updated by hand every time the database schema changed, which means it was one distracted afternoon away from lying.
 
 **Zod schemas are now the single definition.** TypeScript types are inferred from them rather than declared alongside them, so the type and the validator cannot disagree:
 
@@ -2232,6 +2409,7 @@ export type CreateBookingInput = z.infer<typeof createBookingInput>;
 export const bookingStatus = z.enum([
   "HELD",
   "PENDING",
+  "AWAITING_APPROVAL",
   "CONFIRMED",
   "CANCELLED",
   "COMPLETED",
@@ -2243,10 +2421,12 @@ export const bookingResponse = z.object({
   teamId: z.string().uuid().nullable(), // the team created on confirmation (Epic 2); null while HELD
   status: bookingStatus,
   amount: z.number().int(), // integer BDT — never a float
+  onlineAmount: z.number().int().nullable(), // deposit or full price charged online; null before checkout (§6.6)
   currency: z.literal("BDT"),
   paymentStatus: z.enum([
     "UNPAID",
     "PENDING",
+    "DEPOSIT_PAID",
     "PAID",
     "REFUND_PENDING",
     "REFUNDED",
@@ -2261,13 +2441,15 @@ export type BookingResponse = z.infer<typeof bookingResponse>;
 
 One schema object, three enforcement points:
 
-| Consumer         | Usage                                                |
-| ---------------- | ---------------------------------------------------- |
-| `apps/api` REST  | `ZodValidationPipe` on the controller parameter      |
-| `apps/api` tRPC  | `.input(createBookingInput)` on the procedure        |
-| `apps/web` forms | `zodResolver(createBookingInput)` in React Hook Form |
+| Consumer         | Usage                                                               |
+| ---------------- | ------------------------------------------------------------------- |
+| `apps/api` REST  | `@Body({ schema: createBookingInput })` on the controller parameter |
+| `apps/api` tRPC  | `.input(createBookingInput)` on the procedure                       |
+| `apps/web` forms | `zodResolver(createBookingInput)` in React Hook Form                |
 
 The browser gets instant field-level validation and the server independently re-validates — client validation is UX, never a security boundary — but the _rules_ are written once.
+
+On REST the schema rides on the parameter decorator, and Nest 12's built-in `StandardSchemaValidationPipe`, registered globally (§1.4), enforces it. Zod implements Standard Schema, so there is no hand-written `ZodValidationPipe` to maintain. Nest 12 also feeds the same schemas into OpenAPI generation, so the Swagger UI at `/docs` (§20) documents exactly what the pipe enforces.
 
 **Domain event payloads** live in `packages/contracts/src/events/` and are the contract between NestJS and the Go realtime gateway. Go cannot import a Zod schema, so these are the one place where a second representation is unavoidable: the Zod schemas generate JSON Schema at build time, and Go structs are generated from that. The generation step runs in CI, so a payload change that is not mirrored fails the build rather than surfacing as a silently-dropped field at runtime.
 
@@ -2283,7 +2465,7 @@ The browser gets instant field-level validation and the server independently re-
 | **tRPC** `[EXTENSION]` | `/trpc/*` | The Next.js app's own authenticated screens             |
 | **gRPC** `[EXTENSION]` | internal  | `apps/realtime` → `apps/api`                            |
 
-All three are **transports**. Each parses input, calls a service method, and returns. Business logic exists exactly once, in `*.service.ts`. This is why there is no duplication to keep in sync — there is nowhere for logic to be duplicated _to_.
+All three are **transports**. Each parses input, calls a service method, and returns. Business logic exists exactly once, in the service layer — `*.service.ts` and the pure `*.rules.ts` modules it calls (§14.4). This is why there is no duplication to keep in sync — there is nowhere for logic to be duplicated _to_.
 
 ### 11.2 Response Envelope `[REQUIRED]`
 
@@ -2291,7 +2473,7 @@ All three are **transports**. Each parses input, calls a service method, and ret
 { "success": true, "message": "Booking confirmed successfully", "data": {} }
 ```
 
-Produced globally by `ResponseEnvelopeInterceptor` on success and `AllExceptionsFilter` on error. No controller ever constructs it by hand. The one exception is the manager's CSV export (§11.8), which is a file download rather than JSON. Failures set `success: false`, `data: null`, and add an `errors` array for field-level validation detail.
+Produced globally by `ResponseEnvelopeInterceptor` on success and `AllExceptionsFilter` on error. No controller ever constructs it by hand. The one exception is the manager's CSV export (§11.8), which is a file download rather than JSON. Failures set `success: false`, `data: null`, and add an `errors` array for field-level validation detail — built by the validation pipe's `exceptionFactory` (§1.4), one entry per Standard Schema issue (`path`, `message`). The envelope is REST-only: `/trpc` sits outside Nest's interceptors and filters, so tRPC answers in its own format.
 
 Status codes: `400` validation · `401` unauthenticated · `403` forbidden / wrong role / frozen account · `404` not found · `409` conflict (slot taken, duplicate email) · `422` business-rule violation · `429` rate-limited · `500` unexpected.
 
@@ -2341,7 +2523,7 @@ Status codes: `400` validation · `401` unauthenticated · `403` forbidden / wro
 | GET    | `/:id`           | Public            | Details                                            |
 | GET    | `/:id/analytics` | Public            | Peak-hours bar + rating distribution               |
 | POST   | `/`              | role TURF_MANAGER | Create venue                                       |
-| PATCH  | `/:id`           | owner or admin    | Update                                             |
+| PATCH  | `/:id`           | owner or admin    | Update — including `minDepositPercent` and `autoApproveBookings` (§6.6–§6.7) |
 | DELETE | `/:id`           | owner or admin    | Soft delete                                        |
 
 ### 11.7 Schedule & Slots
@@ -2374,9 +2556,12 @@ Routine slots are never created by hand — the rolling generator builds them fr
 | GET    | `/:id`                | booker, venue manager, or admin | Single contract                                                                                    |
 | POST   | `/`                   | player + verified               | **Atomic slot claim** → `HELD` contract (§6.2)                                                     |
 | POST   | `/:id/detect-gateway` | booker                          | Recommend `SSLCOMMERZ` or `STRIPE` (§6.5)                                                          |
-| POST   | `/:id/checkout`       | booker                          | Initiate the chosen gateway — SSLCommerz `GatewayPageURL` or Stripe `clientSecret` (§6.5)          |
+| POST   | `/:id/checkout`       | booker                          | Initiate the chosen gateway for the deposit or the full price (`paymentOption`, §6.6) — SSLCommerz `GatewayPageURL` or Stripe `clientSecret` (§6.5) |
 | POST   | `/ipn`                | Public (server-to-server)       | **Idempotent** — validate `val_id`, confirm (§6.3)                                                 |
 | PATCH  | `/:id/cancel`         | booker or venue manager         | Refund-gated state machine (§6.4); dissolves the booking's team                                    |
+| PATCH  | `/:id/approval`       | venue manager                   | Approve or reject a paid booking awaiting approval (§6.7) — `422` once `approvalDeadlineAt` has passed |
+| PATCH  | `/:id/balance`        | venue manager                   | Optional — mark a deposit booking's at-venue balance received (`balanceCollectedAt`, §6.6)        |
+| POST   | `/:id/report`         | venue manager                   | Report the booking's captain or team to admins — creates a `USER_REPORT` `AdminAlert` (§5.7)      |
 | DELETE | `/:id`                | admin                           | Soft delete — record cleanup only                                                                  |
 
 `POST /api/bookings/ipn` is the highest-risk endpoint in the system: unauthenticated by necessity, mutates payment state, and is delivered at least once. It validates independently against SSLCommerz rather than trusting the payload, is keyed for idempotency, and always returns `200` on a duplicate so the gateway stops retrying.
@@ -2500,7 +2685,7 @@ const claim = trpc.bookings.claim.useMutation({
 });
 ```
 
-Three tRPC procedure types mirror the guards: `publicProcedure`, `protectedProcedure` (auth + accountStatus check), and `roleProcedure(...)`.
+Three tRPC procedure types mirror the guards: `publicProcedure`, `protectedProcedure` (auth + accountStatus check), and `roleProcedure(...)`. They are the only enforcement on `/trpc`: the router is mounted with tRPC's Express adapter outside Nest's router (§1.4), so `JwtAuthGuard` and `RolesGuard` never run there.
 
 ---
 
@@ -2543,22 +2728,21 @@ Go was chosen here rather than for an arbitrary CRUD module because the fit is s
 
 ---
 
-## 13. Observability & Testing `[EXTENSION]`
+## 13. Observability `[EXTENSION]`
 
 ### 13.1 Tracing
 
-OpenTelemetry auto-instrumentation in NestJS, the `otel` SDK in Go. Context propagates through HTTP headers, BullMQ job metadata, and Redis Stream message fields, so a single booking renders as one connected trace:
+OpenTelemetry in NestJS, the `otel` SDK in Go. Context propagates through HTTP headers, BullMQ job metadata, and Redis Stream message fields, so a single booking renders as one connected trace. In Nest, `@opentelemetry/auto-instrumentations-node` covers HTTP, Express, `pg`, and `ioredis`; application spans such as `protectedProcedure`, `BookingService.claimSlot`, and `db.transaction` below are opened with `tracer.startActiveSpan()`. Its NestJS instrumentation supports `@nestjs/core` only below 12, so a small global interceptor opens one span per REST handler in its place:
 
 ```text
 POST /trpc/bookings.claim            ──────────────────────────  142ms
-├─ JwtAuthGuard                       ──                            4ms
-│  └─ prisma.user.findUnique          ─                             3ms
+├─ protectedProcedure                 ──                            4ms
+│  └─ SELECT users                    ─                             3ms
 ├─ BookingService.claimSlot           ────────────────────         96ms
-│  ├─ prisma.$transaction             ───────────────────          91ms
-│  │  ├─ slot.updateMany (claim)      ────────                     31ms
-│  │  ├─ bookingContract.create       ──────                       28ms
-│  │  └─ outboxEvent.create           ────                         19ms
-├─ ResponseEnvelopeInterceptor        ─                             1ms
+│  ├─ db.transaction                  ───────────────────          91ms
+│  │  ├─ UPDATE slot_configurations   ────────                     31ms
+│  │  ├─ INSERT booking_contracts     ──────                       28ms
+│  │  └─ INSERT outbox_events         ────                         19ms
 └─ [async] outbox-relay               ─────                       +840ms
    └─ redis.xadd                      ──                             6ms
       └─ [realtime-go] fanout         ────                          12ms
@@ -2573,17 +2757,294 @@ That trace crossing a language boundary is the artifact worth screenshotting.
 - **Pino** structured JSON logs with a correlation ID injected by middleware and propagated across services. Every log line for one user action is greppable by a single ID.
 - **Grafana** dashboards for the booking funnel, queue health, and realtime connections; alerts on queue depth, refund failure rate, and outbox lag.
 
-### 13.3 Testing Strategy
+---
 
-| Level           | Tool                  | Target                                                                                                                                                                                                                                                                  |
-| --------------- | --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Unit**        | Jest                  | Booking state machine, refund gate, slot generation math (overnight windows, uneven division), time-type classification, difficulty tiering, result windows and the 60% vote rule, the rating average and position weights, the above-95 rule, special-price precedence |
-| **Integration** | Jest + Testcontainers | Real Postgres + Redis. Auth flows, RBAC, soft delete, transactions                                                                                                                                                                                                      |
-| **Concurrency** | Jest + Testcontainers | **50 parallel booking requests at one slot → assert exactly one succeeds and 49 receive 409**; two captains accepting the same player for the same day → exactly one membership                                                                                         |
-| **Contract**    | Zod                   | Every fixture parsed by the shared schema, catching drift                                                                                                                                                                                                               |
-| **E2E**         | Playwright            | Register → verify → explore → book → pay (sandbox) → cancel → refund                                                                                                                                                                                                    |
+## 14. Testing
 
-The concurrency test is the single most valuable test in the suite. It is the executable proof that §6.2 works, it fails loudly if someone "simplifies" the atomic claim into a read-then-write, and it is a genuinely interesting thing to be asked about.
+The suite exists to prove that the three facts in §1.1 hold under pressure: a slot sells exactly once; a payment webhook that arrives twice, late, or never still leaves the books correct; and every rule in Epics 1–10 does what its section says. The scenario lists below are the requirement. Coverage percentages are secondary.
+
+Unit, contract, integration, concurrency, and component tests are `[REQUIRED]` and ship with Phase 1, because the code they guard ships with Phase 1: the atomic claim, the IPN handler, and the refund gate are live from launch. Playwright E2E, worker, and realtime tests are `[EXTENSION]` and arrive with the code they test.
+
+### 14.1 Tooling
+
+One runner, Vitest, covers every TypeScript package (§1.4). Go uses its own toolchain.
+
+| Package                             | Runner                  | Libraries                                                                                                       |
+| ----------------------------------- | ----------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `apps/api`, `apps/worker`           | Vitest + `unplugin-swc` | `@nestjs/testing`, Supertest, Testcontainers (`@testcontainers/postgresql`, `@testcontainers/redis`), fast-check |
+| `packages/contracts`, `packages/db` | Vitest                  | fast-check                                                                                                      |
+| `apps/web`                          | Vitest (jsdom)          | React Testing Library, `@testing-library/user-event`, `@testing-library/jest-dom`, MSW                          |
+| End-to-end                          | Playwright              | —                                                                                                               |
+| `apps/realtime` `[EXTENSION]`       | `go test`               | testify, testcontainers-go                                                                                      |
+
+Coverage uses `@vitest/coverage-v8`. Lint adds `@vitest/eslint-plugin`, so a committed `.only` fails the build.
+
+**Why `unplugin-swc`.** Nest's dependency injection reads constructor parameter types from decorator metadata, and Vite's default TypeScript transform does not reliably emit it. Without that metadata every injected service resolves to `undefined`. Nest's own Vitest recipe swaps in SWC through `unplugin-swc`, and `apps/api` and `apps/worker` do the same. `apps/web` and the packages keep Vite's default.
+
+```ts
+// apps/api/vitest.config.ts
+import swc from "unplugin-swc";
+import { defineConfig } from "vitest/config";
+
+export default defineConfig({
+  plugins: [swc.vite({ module: { type: "es6" } })], // emits the decorator metadata Nest's DI reads
+  test: {
+    coverage: {
+      provider: "v8",
+      include: ["src/**/*.rules.ts"],
+      thresholds: { lines: 90, branches: 90 }, // §14.11
+    },
+    projects: [
+      { extends: true, test: { name: "unit", include: ["src/**/*.spec.ts"] } },
+      {
+        extends: true,
+        test: {
+          name: "integration",
+          include: ["test/**/*.int.spec.ts", "test/**/*.race.spec.ts"],
+          globalSetup: ["test/setup/containers.ts"],
+          testTimeout: 30_000,
+        },
+      },
+    ],
+  },
+});
+```
+
+### 14.2 Levels, Phases & Locations
+
+| Level                                | Scope                                                   | Location                                             | Runs     |
+| ------------------------------------ | ------------------------------------------------------- | ---------------------------------------------------- | -------- |
+| **Unit** `[REQUIRED]`                | Pure domain rules (§14.4)                               | `apps/api/src/**/*.rules.spec.ts`, beside the rule   | Every PR |
+| **Contract** `[REQUIRED]`            | Zod schemas against fixtures and live responses (§14.5) | `packages/contracts/src/**/*.spec.ts` + integration  | Every PR |
+| **Integration** `[REQUIRED]`         | HTTP → service → real Postgres + Redis (§14.6)          | `apps/api/test/**/*.int.spec.ts`                     | Every PR |
+| **Concurrency** `[REQUIRED]`         | Races against the integrity constraints (§14.7)         | `apps/api/test/**/*.race.spec.ts`                    | Every PR |
+| **Component** `[REQUIRED]`           | Interactive UI that carries a rule (§14.8)              | `apps/web/src/**/*.test.tsx`, beside the component   | Every PR |
+| **E2E — fake gateway** `[EXTENSION]` | Full journeys in a browser (§14.9)                      | `apps/web/e2e/`                                      | Every PR |
+| **E2E — sandbox** `[EXTENSION]`      | Real SSLCommerz and Stripe sandboxes on staging (§14.9) | `apps/web/e2e/sandbox/`                              | Nightly  |
+| **Worker & realtime** `[EXTENSION]`  | BullMQ processors, outbox relay, Go gateway (§14.10)    | `apps/worker/test/`, `apps/realtime/**/*_test.go`    | Every PR |
+
+### 14.3 Ground Rules
+
+- **Mock at the process boundary, never inside it.** Tests replace only what leaves the process or depends on the caller's network: SSLCommerz, Stripe, Resend, and the GeoLite2 lookup (every Supertest request comes from `127.0.0.1`). Each sits behind its own injectable provider, so `overrideProvider()` can swap it. Postgres and Redis are never mocked, because a mocked database cannot run a conditional `UPDATE`, enforce a partial unique index, or overlap two transactions — the three things §6.2 relies on.
+- **No rollback-per-test.** Wrapping each test in a transaction that rolls back hides the behaviour under test: the code opens its own `db.transaction()`, and the concurrency tests need separate connections that really commit. Isolation comes from a database per test file instead (§14.6).
+- **Time is an input.** Rules take `now` as a parameter, and application code reads the time only from an injected `Clock`, never `new Date()`, so a unit test can pin the exact moment. Integration tests keep the real clock, because SQL compares against Postgres's `now()` (§6.2) and a faked application clock would disagree with it. They move the _data_ instead: a hold created 16 minutes ago, a result window opened 8 days ago.
+- **Each test builds its own world.** Data comes from factories in `apps/api/test/factories/` (`createVerifiedPlayer()`, `createVenueWithSchedule()`, `createAvailableSlot({ startsAt })`), never from the dev seed. A seed change then cannot break a test, and tests run in any order and in parallel. The seed gets one test of its own: it runs cleanly on an empty database, and the demo credentials log in (§20).
+- **Assert the outcome, not just the response.** A `200` on cancel proves little. The test also reads back the booking's status, the slot's lifecycle, and any `AdminAlert` or `Notification` the rule says must exist.
+- **Spec examples are fixtures.** Every worked example in this document — "10 slots · 40 min unused" (Epic 3), the striker's 94 (Epic 10), "3 up and 2 down is accepted" (Epic 9) — appears as a test. When the code and an example disagree, one of them is wrong, and the failing test forces the decision.
+- **Every bug fix lands with the test that would have caught it** — one that fails without the fix.
+- **A flaky test is a bug.** Fix it or delete it; never retry it until it passes (§14.9).
+
+### 14.4 Unit Tests — Domain Rules `[REQUIRED]`
+
+Pure rules live in `*.rules.ts` files beside the service that uses them: `schedule/slot-generation.rules.ts`, `bookings/refund.rules.ts`, `ratings/rating.rules.ts`. A rules file imports nothing from Nest, Drizzle, Redis, or the clock — inputs in, decision out. The service loads the data, calls the rule, and writes the result. That split is what makes the rules cheap to test exhaustively: thousands of cases in milliseconds, with no containers.
+
+Required scenarios. Each entry is at least one test, and every boundary is tested on both sides:
+
+| Rule                         | Must cover                                                                                                                                                                                                                                                                                                                                                                         |
+| ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Slot generation (Epic 3)     | `floor((close − open) / length)` slots per window; the leftover is reported, never rounded (07:00–23:00 at 90 min → 10 slots, 40 min unused); several windows in one day; a closing time before the opening time runs past midnight and stays on the opening day's grid; Dhaka wall-clock → UTC instants (UTC+6, no DST); no generated slot overlaps a kept held, booked, or hand-edited slot |
+| Time-type classification     | Every edge: 04:59 Night / 05:00 Morning, 11:59 / 12:00, 16:59 / 17:00, 19:59 / 20:00; Night wraps midnight; price bands never change a slot's type                                                                                                                                                                                                                                    |
+| Price precedence (Epic 3)    | One date > date range > always > band price; between two rules of the same kind, the newer wins; the weekend band price applies on Friday and Saturday only; a slot takes the band its _start_ falls in                                                                                                                                                                              |
+| Difficulty ladder (Epic 2)   | Every tier edge (69/70, 74/75, 79/80, 84/85, 89/90, 95/96); Superstar ranks from 96 Gold to 100 Champion                                                                                                                                                                                                                                                                            |
+| Rating engine (Epic 10)      | The running average `(Aₚ × Nₚ + E) / (Nₚ + 1)`; endorsements older than 2 years drop out; the self-rating counts as the first endorsement and stands alone when nothing newer exists; going above 95 needs 10 _distinct_ endorsers (9 → capped at 95, and one endorser twice counts once); position ratings round to the nearest whole number; a locked position stays first; the trait score is strength ticks − weakness ticks, shown as a strength at 10 or more and as a weakness at −25 or less (test 9/10 and −24/−25), at most 5 per side, with a tie for the last place going to more ticks on that side and then A–Z; input outside 40–100 snaps to the nearest bound |
+| Position weights (Epic 10)   | Every default row sums to 1.00; a row that does not is rejected (`422`, §11.9)                                                                                                                                                                                                                                                                                                      |
+| Self-ratings (Epic 1)        | Capped at 40–95; frozen once any endorsement exists                                                                                                                                                                                                                                                                                                                                 |
+| Vote rule (Epic 9)           | No votes → accepted; 3 up / 2 down → accepted (exactly 60%); a single down vote → disputed; only one resubmission                                                                                                                                                                                                                                                                  |
+| Result windows (Epic 9)      | Access ends at the earlier of day 7 and that person's next kickoff; the Sadik / Shakkhor / Srishty example, as written                                                                                                                                                                                                                                                               |
+| Cooldowns (Epic 2)           | Withdrawal → 6-hour cooldown; withdrawal within 2 hours of kickoff → `LATE_PULL_OUT`; the roster freezes at kickoff; the captain cannot withdraw                                                                                                                                                                                                                                    |
+| Refund policy (§6.4)         | Exactly 6 h before kickoff → full refund minus the fee; 5 h 59 m → no refund, plus cooldown and alert; manager cancel → full refund; platform fault → full refund including the fee                                                                                                                                                                                                 |
+| Booking state machine (§6.4) | Every allowed transition, and every disallowed one rejected; a manager cancel is refused while `paymentStatus` is `PAID` or `DEPOSIT_PAID` and `refundStatus ≠ SUCCEEDED`                                                                                                                                                                                                                              |
+| Money (§10.1)                | ৳500 → `"500.00"` for SSLCommerz and `50000` for Stripe; an IPN `"500.00"` → 500; a webhook amount that differs from the contract's `onlineAmount` → not confirmed                                                                                                                                                                                                                           |
+| Gateway detection (§6.5)     | BD with no international flag → SSLCommerz; non-BD, or a Stripe preference → Stripe; an explicit override wins                                                                                                                                                                                                                                                                     |
+| Match history (Epic 9)       | Keeps the 20 most recent plus up to 5 pinned; an unpinned match rejoins the 20; a match whose result is in progress is never pruned                                                                                                                                                                                                                                               |
+| Hold window (§6.2)           | Exactly 15 minutes: a payment validated at 14 m 59 s confirms; at 15 m 00 s it is late and refunded in full |
+| Deposits (§6.6)              | `ceil(amount × percent / 100)`: ৳1,250 at 30% → ৳375, ৳1,001 at 30% → ৳301; the setting accepts 1–100 and rejects 0 and 101; at 100% there is no deposit option; the balance is `amount − onlineAmount`; refunds cover `onlineAmount` only |
+| Approval deadline (§6.7)     | Payment + 9 h, or kickoff if that comes sooner; a decision after the deadline is refused |
+| Clubs (Epic 7)               | Tag is 3–5 uppercase letters; roster cap of 30, owner included                                                                                                                                                                                                                                                                                                                     |
+
+**Property-based tests.** Where a rule must hold for every input rather than a handful of examples, fast-check generates the inputs:
+
+- **Slot generation** — slots never overlap, all fall inside their window, the count equals the floor, and the leftover is shorter than one slot.
+- **Weights** — setting the overall to _X_ fills all six attributes with _X_ and recalculates back to exactly _X_, for every position and every _X_ from 40 to 100. This is the property the "every row sums to 1.00" rule exists to protect.
+- **Price precedence** — the result is always one of the candidate prices, and adding a less specific rule never changes it.
+- **Rating average** — always between the smallest and largest counted value.
+
+### 14.5 Contract Tests `[REQUIRED]`
+
+- Every fixture in `packages/contracts/fixtures/` parses with its schema. The same fixtures are the MSW responses in component tests (§14.8), so the browser is never tested against a shape the server cannot send.
+- Every integration test that reads a response body parses it with the matching response schema (`bookingResponse.parse(res.body.data)`), and the envelope with the envelope schema. This is the check that catches the API drifting from its own contract; a valid fixture only proves the fixture is valid.
+- The JSON Schema → Go struct generation (§10.2) runs in CI and fails on any uncommitted difference. `[EXTENSION]`
+
+### 14.6 Integration Tests `[REQUIRED]`
+
+**The app under test.** `apps/api/src/bootstrap.ts` exports `appOptions` (the `NestFactory` options in §1.4) and `configureApp(app)` (every setup call after it). `main.ts` is three lines on top of those. The test harness builds the app with `Test.createTestingModule({ imports: [AppModule] })`, so providers can be overridden, then calls `createNestApplication(appOptions)`, `configureApp(app)`, and `app.init()`, and hands `app.getHttpServer()` to Supertest. Route order, body parsing, and raw-body capture therefore behave exactly as in production. A test app assembled by hand would drift from `main.ts` the first time someone adds a setup line to one and not the other.
+
+**Databases.** A Vitest `globalSetup` starts one Postgres container and one Redis container per run. Postgres runs the same major version as the Supabase project (16, §1.4). The setup applies the committed migrations with `drizzle-kit migrate` into a template database and passes connection details to tests with `provide()` / `inject()`. Each test file then gets its own database through `CREATE DATABASE … TEMPLATE`, which takes milliseconds, lets files run in parallel, and lets a file do something destructive (such as dropping an index, §14.7) without affecting any other file. Using the committed migrations rather than `drizzle-kit push` matters: an index declared in the schema that never made it into a migration fails here, not in production. Each file also gets its own Redis key prefix for throttler and cache keys, and nothing calls `FLUSHALL`.
+
+**Overridden providers.** `SslcommerzClient`, `StripeClient`, `Mailer` (Resend), and `GeoIpLookup` are replaced with fakes from `apps/api/test/fakes/`, each scriptable per test: validation returns `VALID`, `INVALID`, or a mismatched amount; a refund succeeds or fails; sent email is captured for the test to read. Everything else is real.
+
+**Stripe webhooks** are signed in the test with `stripe.webhooks.generateTestHeaderString({ payload, secret })` and posted as raw bytes, so the real `constructEvent()` call verifies them through `@RawBody()`. Stubbing the signature check would skip the part of §6.5 most likely to break.
+
+Required scenarios:
+
+| Area                           | Must cover                                                                                                                                                                                                                                                                                                                                                              |
+| ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Auth & sessions (Epic 1)       | Register stores a bcrypt hash (cost 12); login issues the token pair; refresh rotates; replaying a used refresh token revokes the whole family and raises an `AdminAlert`; a frozen user gets `403` on the very next request and cannot refresh; `EmailVerifiedGuard` refuses unverified accounts on booking, hosting, and applying                                      |
+| Access control (§11.3)         | A table-driven matrix of every route × every caller (anonymous, unverified player, player, manager, admin) → expected status. The route list comes from the OpenAPI document Nest builds for `/docs` (§10.2), and the test fails on any route missing from the matrix, so no endpoint ships without a decision about who may call it. Ownership: a manager cannot touch another manager's venue, schedule, or slots |
+| HTTP layer (§1.4, §11.2)       | `GET /api/bookings/export` is not captured by `/:id`; `PATCH /api/slots/bulk` reaches the bulk handler; success and error envelopes match §11.2, including the `errors` array on a validation failure; the CSV export is `text/csv`, outside the envelope; `/healthz` and `/readyz` return `200`                                                                       |
+| Data integrity (§10.1)         | Each partial unique index rejects a direct duplicate insert with `23505`, which the API maps to `409`; captains are exempt from `one_match_per_day`; running the slot job twice creates no duplicates; soft-deleted rows are invisible through `SoftDeleteRepository` and visible through `withDeleted()`; a soft-deleted slot does not block recreating its start time |
+| SSLCommerz (§6.1, §6.3)        | The success redirect alone confirms nothing; an IPN posted form-encoded (`.type("form")`) and validated `VALID` confirms the booking and creates its team; `INVALID` changes nothing; a mismatched amount changes nothing; a duplicate IPN returns `200` with the stored response and confirms once; a validated deposit confirms with `DEPOSIT_PAID`; an IPN arriving after the 15-minute hold expired does not confirm, is refunded in full, and raises a `LATE_PAYMENT_REFUND` alert |
+| Stripe (§6.5)                  | A tampered body or the wrong secret is rejected; `payment_intent.succeeded` confirms once, even when delivered twice; `payment_intent.payment_failed` releases the slot; `charge.refunded` completes a cancellation; a `payment_intent.succeeded` after the hold expired is refunded in full                                                                                                                                                     |
+| Deposits & approval (§6.6–§6.7) | Checkout sends the gateway `onlineAmount`, never `amount`; a venue at 100% offers no deposit; with auto-approval off, a paid booking waits as `AWAITING_APPROVAL` with its slot locked and no team; approve → `CONFIRMED` and a team; reject → full refund, then the slot is released; the sweep refunds a booking left unanswered past `approvalDeadlineAt`; approving after the deadline → `422`; marking a balance received is optional and works only on the manager's own venue; a report creates a `USER_REPORT` alert |
+| Refund gate (§6.4)             | A failed refund leaves the booking `REFUND_PENDING`, the slot locked and unsellable, and an `AdminAlert` raised; a manager cancel is refused until the refund succeeds                                                                                                                                                                                                 |
+| Hold expiry (§6.2)             | A hold older than 15 minutes is cancelled when the sweep runs: the slot returns to `AVAILABLE` and any Stripe Payment Intent is cancelled                                                                                                                                                                                                                                                                                        |
+| Schedule (Epic 3)              | Saving a schedule keeps held, booked, and hand-edited slots; a date closure removes available slots and lists — but does not cancel — paid bookings inside it; a one-off slot that overlaps another → `409`; editing a held or booked slot → `409`                                                                                                                      |
+| Teams (Epic 2)                 | Accepting a request invalidates the player's other requests and offers for that Dhaka day in the same transaction; at most 2 VCs; the roster cap follows the format                                                                                                                                                                                                    |
+| Matches & ratings (Epics 9–10) | The submitter cannot vote; a submission after the caller's window closed → `422`; `playerStats` naming a non-roster player is rejected; acceptance increments the counters in the same transaction; endorsing before acceptance, or twice for one match, is rejected; `PATCH /api/players/:id` cannot write `selfRating` once an endorsement exists                     |
+| Clubs & chat (Epics 7–8)       | A second club membership → `409`; the 31st member is refused; the tag changes once, then `422`; the 201st message deletes the oldest in the same transaction; a Turf Manager posting in the global room → `403`; the DM permission matrix in both directions; a second DM between the same pair reuses the room; posting faster than once per 2 s → `429`            |
+| Public forms (§5.5)            | The sixth `POST /api/contact` within an hour from one IP → `429`, with the IP read through `trust proxy` (§1.4)                                                                                                                                                                                                                                                        |
+
+Phase 1's scheduled sweeps (`@nestjs/schedule`) are tested by calling the sweep method directly, never by waiting for its interval.
+
+### 14.7 Concurrency Tests `[REQUIRED]`
+
+These are the most valuable tests in the suite. They are the executable proof that §6.2 works, and the only tests that fail if someone "simplifies" an atomic write into a read-then-write.
+
+```ts
+// apps/api/test/bookings/slot-claim.race.spec.ts
+it("sells a slot exactly once under 50 parallel claims", async () => {
+  const slot = await factories.createAvailableSlot({ startsAt: hoursFromNow(48) });
+  const players = await factories.createVerifiedPlayers(50);
+
+  const responses = await Promise.all(
+    players.map((player) =>
+      request(server).post("/api/bookings").set(authHeader(player)).send({ slotId: slot.id }),
+    ),
+  );
+
+  expect(responses.filter((r) => r.status === 201)).toHaveLength(1);
+  expect(responses.filter((r) => r.status === 409)).toHaveLength(49);
+  expect(await db.$count(bookingContracts, eq(bookingContracts.slotId, slot.id))).toBe(1);
+});
+```
+
+Three details decide whether this test proves anything:
+
+- **Run it twice.** Run it once on the normal schema, and once in a second file that first drops `booking_active_slot` in its own database. On the normal schema the partial index would stop a broken claim and the test would still pass. Without the index, only the atomic claim stands between 50 requests and 50 bookings, so the second run is the one that proves layer 1 works on its own. Before trusting it, rewrite the claim locally as a select-then-update and watch the second run fail.
+- **Use 50 different players**, not one player 50 times. Otherwise per-user throttling (§5.5) turns most requests away before they reach the claim, and the test passes without exercising it.
+- **Give the database a real connection pool.** The test pool allows at least 10 connections. On a single connection the requests queue one behind another and never overlap, and a read-then-write claim passes.
+
+Other races, tested the same way:
+
+| Race                                                                     | Expected                                               |
+| ------------------------------------------------------------------------ | ------------------------------------------------------ |
+| Two captains accept the same player for the same Dhaka day               | Exactly one membership; the losing captain gets `409`  |
+| The same IPN delivered twice _at the same moment_, not one after another | One confirmation; both responses `200`                 |
+| The same Stripe event delivered twice at the same moment                 | One confirmation                                       |
+| One player accepts invites from two clubs at once                        | One club membership                                    |
+| The 30th and 31st members accept at the same moment                      | The roster stops at 30                                 |
+| An IPN validated at the same moment the hold-expiry sweep runs           | Either confirmed with the slot `BOOKED`, or released and refunded — never both |
+| A manager approves at the same moment the approval-deadline sweep runs   | Either confirmed or refunded — never both              |
+| The slot-horizon job started twice at once                               | No duplicate slots                                     |
+
+### 14.8 Frontend Component Tests `[REQUIRED]`
+
+Component tests cover UI that carries a rule of its own, not every component. Each test renders the real component with React Testing Library and drives it the way a user would with `user-event`. It finds elements by role, label, and text, never by class name or test ID. API calls go to MSW handlers that return the contract fixtures (§14.5).
+
+Must cover:
+
+- **Endorsement form** — the slider and number box stay in sync in both directions; 38 snaps to 40 and 104 to 100; setting the overall fills all six attributes; editing an attribute recalculates the overall with the displayed position's weights; picking a trait turns it into a removable tag and takes it out of the list, removing the tag puts it back, and no trait can be picked as both a strength and a weakness.
+- **Registration** — 1–3 positions; ticking "Others" reveals the free-text field; self-ratings outside 40–95 are refused by the shared Zod schema.
+- **Schedule wizard** — the preview shows "10 slots · 40 min unused" for the Epic 3 example; overlapping bands and uncovered hours are flagged.
+- **Slot calendar** — an optimistic edit rolls back, with an explanation, when the server answers `409`.
+- **Promo price** — the base price is struck through beside the discount.
+- **Checkout** — offers a deposit only when the venue's minimum is below 100%, and shows the deposit, the balance due at the venue, and the full price.
+- **Chat drawer** — a Turf Manager sees the info banner, not an input, on the Global tab; the Club tab is hidden without a membership.
+- **Explore filter bar** — changing a filter updates the URL query string, and loading that URL restores the filters.
+- **Empty states** — each list named in §5.5 renders its designed empty state, not a bare "No data".
+
+React Testing Library cannot render async Server Components, so the pages built from them (`/`, `/explore`, `/explore/:id`) are covered by Playwright (§14.9). Do not snapshot whole component trees: those snapshots break on every harmless markup change and get re-approved without being read.
+
+### 14.9 End-to-End Tests `[EXTENSION]`
+
+Playwright lives in `apps/web/e2e/`, with a `webServer` entry that starts both `apps/api` and `apps/web`. There are two suites.
+
+**PR suite (fake gateway).** Runs on every pull request against a local stack: a fresh Postgres and Redis, migrated and seeded. The API starts with `PAYMENTS_MODE=fake`, which registers `TestSupportModule` in place of the real gateway and mail clients:
+
+- The fake SSLCommerz client returns a `GatewayPageURL` pointing at a minimal hosted page under `/__test/sslcommerz/:tranId`, with Pay, Fail, and Cancel buttons. Pay posts a form-encoded IPN to `/api/bookings/ipn` exactly as SSLCommerz would, then redirects to the success URL. The real IPN handler, validation call, and idempotency key all run.
+- The fake mailer stores outgoing mail and serves it at `/__test/mail?to=`. That is how the test reads the verification link; tokens are stored as SHA-256 hashes, so the database cannot give the link back.
+
+`TestSupportModule` and every `/__test/*` route exist only in fake mode, and the API refuses to start when `PAYMENTS_MODE=fake` and `NODE_ENV=production`.
+
+Journeys:
+
+1. Register → verify email → explore with two filters → book → pay (fake SSLCommerz) → the booking shows as confirmed in My Bookings → cancel 6 h or more before kickoff → refund → the slot is available again.
+2. A failed payment leaves the slot `AVAILABLE` and the booking unpaid.
+3. Deposit with approval: at a venue with a 30% minimum and auto-approval off, pay the deposit → the booking shows as awaiting approval → the manager approves → it shows as confirmed, with the balance due at the venue. The same journey with a rejection ends in a full refund.
+4. Manager: create a venue → schedule wizard → slots appear on `/explore/:id` → set a special price → players see it.
+5. Admin freezes a player → the player's next action is refused.
+6. Starting from an already-ended match in the E2E seed: submit the result → teammates vote → accepted → endorse a teammate → the rating changes on their profile.
+
+Stripe Elements cannot run without Stripe's servers, so the PR suite covers the SSLCommerz path end to end and the Stripe path only up to the gateway switch. The Stripe webhook itself is still covered on every PR by the integration tests (§14.6).
+
+**Nightly suite (real sandboxes).** Runs against **staging**: a second deployment of `apps/web` and `apps/api` with SSLCommerz sandbox and Stripe test-mode keys and its own Supabase project. It needs a deployment because both gateways must reach the API's webhook endpoints over the public internet. It starts from the seeded demo player, with no email round-trip, and covers two flows:
+
+- Pay with the SSLCommerz sandbox → IPN → confirmed → cancel → sandbox refund.
+- Pay with Stripe test card `4242 4242 4242 4242` inside the Elements iframe (`frameLocator`) → webhook → confirmed → cancel → `charge.refunded`.
+
+A nightly failure opens an issue instead of blocking merges, because a sandbox outage is not a code defect.
+
+Rules for both suites:
+
+- Create users and data through the API in `beforeEach`. Only the registration journey registers through the UI.
+- Locate elements by role, label, and text: no CSS selectors and no `waitForTimeout`.
+- Use `trace: "on-first-retry"` and one retry in CI, run with `--fail-on-flaky-tests`. A retry yields a trace to debug, never a pass.
+
+### 14.10 Worker & Realtime Tests `[EXTENSION]`
+
+- **BullMQ processors** (`apps/worker`) stay thin: each loads the job data and calls a service method, which is tested like any other service against real Postgres. One integration test per queue checks that the job is enqueued with the right delay and options, and that running the same job twice changes nothing the second time. At-least-once delivery (§6.3) means every processor will eventually run twice.
+- **Outbox relay** — an event committed with its state change is published; an event whose transaction rolled back never is; a relay crash between publishing and marking an event sent republishes it, and consumers ignore the duplicate.
+- **Go gateway** (`apps/realtime`) — `go test` with testify:
+  - A connection with an invalid or expired JWT is refused (Fiber's `app.Test()` for the upgrade request).
+  - An event for `venue:A` reaches A's subscribers and not B's.
+  - Events published while the gateway is down are delivered after it restarts (real Redis via testcontainers-go).
+  - The gRPC calls to Nest run against an in-process fake server.
+  - The generated event structs round-trip every event fixture from `packages/contracts`.
+
+### 14.11 Coverage
+
+- CI fails when line or branch coverage of the domain rules (`apps/api/src/**/*.rules.ts`) drops below **90%**.
+- There is no global threshold. A repo-wide number rewards tests of glue code and markup written to move a percentage, and says nothing about whether the rules that matter are tested.
+- Coverage shows which lines ran, not whether anything checked them. The scenario lists in §14.4–§14.10 are the requirement; the threshold only guards against a rule shipping with no tests at all.
+- Coverage reports for every package are uploaded as CI artifacts.
+
+### 14.12 Continuous Integration
+
+CI runs on GitHub Actions. Turborepo runs each package's `test` script and caches the result by its inputs, so an unchanged package is not retested.
+
+| Trigger                     | Jobs                                                                                                                                                                                                                                                           | Blocks merge                  |
+| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------- |
+| Every PR and push to `main` | Typecheck · lint · `drizzle-kit generate` leaves no uncommitted migration · unit, contract, and component tests with the coverage gate · integration and concurrency tests (GitHub's Ubuntu runners include Docker, which Testcontainers uses) | Yes                           |
+| Every PR, from Phase 3      | Playwright PR suite (fake gateway), with traces uploaded on failure                                                                                                                                                                                            | Yes                           |
+| Nightly                     | Playwright sandbox suite against staging                                                                                                                                                                                                                       | No — a failure opens an issue |
+
+`main` is protected: the blocking jobs must pass before a merge, and deploys (§20) run only from a green `main`.
+
+### 14.13 Running the Suites Locally
+
+```bash
+pnpm test        # unit, contract, and component tests in every package (no containers)
+pnpm test:int    # apps/api integration and concurrency tests (needs Docker or Podman)
+pnpm test:e2e    # Playwright PR suite against a local stack   [EXTENSION]
+```
+
+Testcontainers needs a container engine. Docker works as-is. On Podman, the Fedora default, enable the Docker-compatible socket and point Testcontainers at it:
+
+```bash
+systemctl --user enable --now podman.socket
+export DOCKER_HOST="unix://$XDG_RUNTIME_DIR/podman/podman.sock"
+export TESTCONTAINERS_RYUK_DISABLED=true   # only if the Ryuk cleanup container fails to start
+```
 
 ---
 
@@ -2599,7 +3060,7 @@ The concurrency test is the single most valuable test in the suite. It is the ex
 | Redis            | Upstash / Railway                                |
 | Traces & metrics | Grafana Cloud                                    |
 
-**Migrations use `prisma migrate deploy` in CI, never `migrate dev`.** `migrate dev` requires creating a shadow database, which hosted Supabase may not permit. Author migrations against local Postgres, commit them, let the deploy apply them.
+**Migrations use `drizzle-kit migrate` in CI, never `drizzle-kit push`.** `push` writes schema changes straight into the database with no migration file to review, commit, or replay — fine for a throwaway local database, wrong for Supabase. Author migrations with `drizzle-kit generate`, which diffs the schema against the snapshots committed in `packages/db/drizzle/meta` (no shadow database, no live connection), commit them, let the deploy apply them over `DIRECT_URL`.
 
 _IPv6 caveat:_ Supabase direct connections are IPv6-only unless the IPv4 add-on is enabled. If the API host has IPv4-only egress, point `DIRECT_URL` at the session-mode pooler. Confirm exact connection strings from the Supabase dashboard rather than assembling them from memory — the formats have changed between releases.
 
@@ -2613,6 +3074,7 @@ _IPv6 caveat:_ Supabase direct connections are IPv6-only unless the IPv4 add-on 
 - [ ] Demo credentials — player, manager, admin — verified against the deployed backend
 - [ ] Seed data with zero placeholder content: real Dhaka addresses, realistic prices and descriptions
 - [ ] README with setup, env template, and architecture diagram
+- [ ] CI green on `main` — unit, contract, component, integration, and concurrency suites, with the domain-rule coverage gate (§14)
 
 ---
 
@@ -2622,10 +3084,10 @@ Summary:
 
 | Phase                 | Contents                                                                                                                                                                                                                                                                                                                                        | Status            |
 | --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------- |
-| **0 — Foundation**    | Monorepo, `packages/db` + `packages/contracts`, NestJS bootstrap, envelope + filter + pipe, Postgres + Redis, seed                                                                                                                                                                                                                              | Prerequisite      |
-| **1 — Core**          | 10 modules with CRUD + soft delete, JWT auth + guards, REST + tRPC, React Query wiring, SSLCommerz + Stripe dual-gateway, atomic claim + partial index, weekly schedule + rolling slot calendar, match log + result voting, endorsements + rating engine, Clubs (social layer), Chat polling (Global + Club + DMs), Swagger + Postman, deployed | **◄ LAUNCH LINE** |
+| **0 — Foundation**    | Monorepo, `packages/db` + `packages/contracts`, NestJS bootstrap, envelope + filter + pipe, Postgres + Redis, seed, test harness + CI (§14)                                                                                                                                                                                                                              | Prerequisite      |
+| **1 — Core**          | 10 modules with CRUD + soft delete, JWT auth + guards, REST + tRPC, React Query wiring, SSLCommerz + Stripe dual-gateway, atomic claim + partial index, weekly schedule + rolling slot calendar, match log + result voting, endorsements + rating engine, Clubs (social layer), Chat polling (Global + Club + DMs), Swagger + Postman, unit + contract + integration + concurrency + component tests (§14), deployed | **◄ LAUNCH LINE** |
 | **2 — Skill payload** | Redis caching, BullMQ + Bull Board (incl. club invite expiry job), outbox + idempotency, outbound webhooks, Google OAuth, RTK tactical planner, VS matches (home/away)                                                                                                                                                                          | Upside            |
-| **3 — Senior signal** | Go realtime gateway, Redis Streams, gRPC, WebSocket chat (replaces polling), OpenTelemetry → Grafana, Testcontainers + concurrency test, Playwright                                                                                                                                                                                             | Upside            |
+| **3 — Senior signal** | Go realtime gateway, Redis Streams, gRPC, WebSocket chat (replaces polling), OpenTelemetry → Grafana, Playwright E2E — fake-gateway PR suite + nightly sandbox suite on staging (§14.9)                                                                                                                                                                                             | Upside            |
 
 **The discipline: do not start Phase 2 until Phase 1 is deployed and launched.** A finished Phase 1 with a working URL is worth more than a half-built Phase 3 — real users can use it.
 
