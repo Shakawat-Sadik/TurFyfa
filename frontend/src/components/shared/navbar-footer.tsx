@@ -1,8 +1,7 @@
 'use client';
 
-import Link from 'next/link';
 import { useAppStore, type ViewName } from '@/store/use-store';
-import { Button } from '@/components/ui/button';
+import { Button } from '@/components/ui/shadcn-basic/button';
 import { Avatar, AvatarFallback } from '@/components/ui/avatar';
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger,

@@ -12,10 +12,10 @@ import {
   CardHeader,
   CardTitle,
 } from '@/components/ui/card';
-import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input';
-import { Label } from '@/components/ui/label';
-import { Separator } from '@/components/ui/separator';
+import { Button } from '@/components/ui/shadcn-basic/button';
+import { Input } from '@/components/ui/shadcn-basic/input';
+import { Label } from '@/components/ui/shadcn-basic/label';
+import { Separator } from '@/components/ui/shadcn-basic/separator';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Slider } from '@/components/ui/slider';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';

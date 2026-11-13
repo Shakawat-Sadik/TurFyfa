@@ -3,6 +3,9 @@ import { Geist, Geist_Mono, Montserrat, Merriweather } from "next/font/google";
 import "./globals.css";
 import { cn } from "@/lib/utils";
 import { Navbar, Footer } from "@/components/shared/navbar-footer";
+// import { Footer } from "@/components/shared/navbar-footer";
+// import { Navbar } from "@/components/shared/Navbar-x-Footer";
+// import { Footer, Navbar } from "@/components/shared/Navbar-x-Footer";
 import { RouteSync } from "@/components/shared/route-sync";
 import { Toaster } from "@/components/ui/toaster";
 import { SmoothScroll } from "@/components/ui/smooth-scroll";
@@ -50,7 +53,7 @@ export default function RootLayout({
       <body className="min-h-full flex flex-col">
         <SmoothScroll>
           <RouteSync />
-          <Navbar />
+          <Navbar className="sticky top-0 z-50" />
           <main className="flex flex-1 flex-col">{children}</main>
           <Footer />
           <Toaster />

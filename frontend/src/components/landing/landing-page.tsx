@@ -13,7 +13,7 @@ import {
   ArrowRight,
 } from 'lucide-react';
 import { useAppStore } from '@/store/use-store';
-import { Button } from '@/components/ui/button';
+import { Button } from '@/components/ui/shadcn-basic/button';
 import {
   Card,
   CardContent,
@@ -23,7 +23,7 @@ import {
   CardDescription,
 } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
-import { Input } from '@/components/ui/input';
+import { Input } from '@/components/ui/shadcn-basic/input';
 import {
   Accordion,
   AccordionContent,
@@ -124,7 +124,7 @@ const testimonials = [
 export function LandingPage() {
   const navigate = useAppStore((s) => s.navigate);
 
-  const handleSubscribe = (e: React.FormEvent<HTMLFormElement>) => {
+  const handleSubscribe = (e: React.SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
     const fd = new FormData(e.currentTarget);
     const email = fd.get('email') as string;

@@ -9,7 +9,7 @@ import {
 } from "@shadcn/react/message-scroller"
 import { cn } from "cn"
 
-import { Button } from "@/components/ui/button"
+import { Button } from "@/components/ui/shadcn-basic/button"
 import { ArrowDownIcon } from "lucide-react"
 
 function MessageScrollerProvider(

@@ -1,0 +1,11 @@
+{
+  "name": "turfifa-monorepo",
+  "private": true,
+  "scripts": {
+    "dev": "pnpm --filter turfifa.com dev",
+    "build": "pnpm --filter turfifa.com build",
+    "lint": "pnpm --filter turfifa.com lint",
+    "start": "pnpm --filter turfifa.com start"
+  },
+  "packageManager": "pnpm@12.18.0"
+}

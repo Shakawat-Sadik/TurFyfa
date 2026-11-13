@@ -10,17 +10,18 @@ import { iNavItems } from "@/lib/interfaces";
 
 const navLinks: iNavItems[] = [
   { name: "Home", href: "/" },
-  { name: "Explore", href: "/explore" },
-  { name: "About", href: "/about" },
-  { name: "Contact", href: "/contact" },
+  { name: "Explore Turfs", href: "/turfs" },
+  { name: "Game Plan", href: "/game-plans" },
+  { name: "Tournaments", href: "/tournaments" },
 ];
 
-export const Navbar = () => {
+export const Navbar = ({ className }: { className?: string }) => {
   const { theme, setTheme } = useTheme();
   const pathname = usePathname();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const renderLink = (link: iNavItems, i: number) => (
+
     <Link
       key={i}
       href={link.href}
@@ -30,12 +31,12 @@ export const Navbar = () => {
         pathname === link.href ? "text-primary" : "text-muted-foreground",
       )}
     >
-      {link.name}
+      {link.icon} {link.name}
     </Link>
   );
 
   return (
-    <div className="navbar flex items-center justify-between px-4 py-3 border-b border-border">
+    <div className={cn("navbar flex items-center justify-between px-4 py-3 border-b border-border", className)}>
       <Link href="/" className="font-bold text-lg">
         Turfifa
       </Link>

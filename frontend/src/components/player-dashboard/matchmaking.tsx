@@ -4,8 +4,8 @@ import { useEffect, useState, useCallback } from 'react';
 import { useAppStore } from '@/store/use-store';
 import { Card, CardContent } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
-import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input';
+import { Button } from '@/components/ui/shadcn-basic/button';
+import { Input } from '@/components/ui/shadcn-basic/input';
 import { Skeleton } from '@/components/ui/skeleton';
 import {
   Select,

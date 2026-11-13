@@ -1,6 +1,6 @@
 import Link from 'next/link';
 import { ArrowRight, Zap, Target, Shield, TrendingUp } from 'lucide-react';
-import { Button } from '@/components/ui/button';
+import { Button } from '@/components/ui/shadcn-basic/button';
 
 const TEAM = [
   {

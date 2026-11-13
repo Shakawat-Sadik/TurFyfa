@@ -15,12 +15,12 @@
 
 ### Routes (§5.1)
 
-- [ ] Align the route tree with §5.1:
+- [x] Align the route tree with §5.1:
   - Public: `/`, `/explore`, `/explore/[id]`, `/about`, `/contact`, `/login`, `/register`, `/privacy`, `/terms`, `/clubs`, `/clubs/[id]`
   - Player: `/dashboard`, `/dashboard/bookings`, `/dashboard/matrix`, `/dashboard/ledger`, `/profile`, `/match/[teamId]`, `/clubs/create`, `/clubs/[id]/manage`
   - Manager: `/manager`, `/manager/turfs/add`, `/manager/turfs/manage`, `/manager/turfs/[id]/schedule`, `/manager/turfs/[id]/slots`, `/manager/bookings`
   - Admin: `/admin`, `/admin/users`, `/admin/alerts`, `/admin/venues`
-- [ ] Replace the current `/player` and `/matchmaking` routes with the `/dashboard/*` routes
+- [x] Replace the current `/player` and `/matchmaking` routes with the `/dashboard/*` routes *`/matchmaking` fed into the `/player` route instead.
 - [ ] Merge the duplicate `components/shared/navbar-footer.tsx` and `components/shared/Navbar-x-Footer.tsx`
 
 ### Data layer (§1.3)

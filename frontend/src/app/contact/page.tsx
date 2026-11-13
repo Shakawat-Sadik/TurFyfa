@@ -2,10 +2,10 @@
 
 import { useState } from 'react';
 import { Mail, Phone, MapPin, Send, CheckCircle2 } from 'lucide-react';
-import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input';
+import { Button } from '@/components/ui/shadcn-basic/button';
+import { Input } from '@/components/ui/shadcn-basic/input';
 import { Textarea } from '@/components/ui/textarea';
-import { Label } from '@/components/ui/label';
+import { Label } from '@/components/ui/shadcn-basic/label';
 import { Card, CardContent } from '@/components/ui/card';
 
 const CONTACT_DETAILS = [

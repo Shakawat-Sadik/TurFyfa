@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { useEffect } from 'react';
-import { Button } from '@/components/ui/button';
+import { Button } from '@/components/ui/shadcn-basic/button';
 
 // Shared UI for every route-level error.tsx boundary (PRD §5).
 // Each route's error.tsx stays a thin wrapper around this so the crash screen

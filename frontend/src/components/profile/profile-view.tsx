@@ -3,7 +3,7 @@
 import { useAppStore, type UserData } from '@/store/use-store';
 import { Card, CardContent } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
-import { Separator } from '@/components/ui/separator';
+import { Separator } from '@/components/ui/shadcn-basic/separator';
 import {
   Star,
   CalendarCheck,
