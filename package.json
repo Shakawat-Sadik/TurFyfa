@@ -1,11 +1,18 @@
 {
-  "name": "turfifa-monorepo",
+  "name": "turfyfa-monorepo",
   "private": true,
+  "packageManager": "pnpm@12.21.0",
+  
   "scripts": {
-    "dev": "pnpm --filter turfifa.com dev",
-    "build": "pnpm --filter turfifa.com build",
-    "lint": "pnpm --filter turfifa.com lint",
-    "start": "pnpm --filter turfifa.com start"
+    "dev": "turbo run dev",
+    "build": "turbo run build",
+    "lint": "turbo run lint",
+    "check-types": "turbo run check-types",
+    "web:dev": "turbo run dev --filter=@turfyfa/web",
+    "web:preview": "pnpm --filter @turfyfa/web cf:preview",
+    "web:deploy": "pnpm --filter @turfyfa/web cf:deploy"
   },
-  "packageManager": "pnpm@12.18.0"
+  "devDependencies": {
+    "turbo": "^2.11.11"
+  }
 }

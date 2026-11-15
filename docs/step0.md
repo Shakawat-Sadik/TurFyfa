@@ -7,7 +7,7 @@ A step-by-step guide to move Turfifa from "one Next.js folder" to the monorepo d
 
 - `apps/web` (the Next.js app) inside a Turborepo + pnpm workspace,
 - an empty `packages/contracts` package that already works, ready for shared Zod schemas,
-- the site live at `https://turfifa-web.<your-subdomain>.workers.dev`,
+- the site live at `https://turfyfa-web.<your-subdomain>.workers.dev`,
 - automatic redeploys every time you push to `main`.
 
 ---
@@ -36,7 +36,7 @@ turfifa.com/
 ```text
 turfifa.com/
 ├── apps/
-│   └── web/           ← the Next.js app (package name "@turfifa/web")
+│   └── web/           ← the Next.js app (package name "@turfyfa/web")
 ├── packages/
 │   ├── config/        ← shared TypeScript settings
 │   └── contracts/     ← shared Zod schemas (empty for now)
@@ -59,11 +59,25 @@ turfifa.com/
 
 ```bash
 node -v      # should print v24.x
-pnpm -v      # should print 10.x
+pnpm -v      # should print 12.21.0 (the version pinned in the root package.json)
 git --version
+which -a pnpm   # should list exactly ONE path
 ```
 
-If `pnpm` is missing: `corepack enable` and then `corepack prepare pnpm@10.12.4 --activate`.
+**Have exactly one pnpm installed.** If `which -a pnpm` lists several paths (e.g. one from `npm install -g pnpm`, one under `~/.nvm/…`, one under `~/.local/share/pnpm`), they are different versions that hand work to each other, and you'll see warnings like *"pnpm is running through Node.js because the script that installs its native binary was skipped"*. Keep pnpm's own install and remove the npm-installed copies:
+
+```bash
+npm uninstall -g pnpm                                          # the ~/.npm-global copy
+npm uninstall -g pnpm --prefix ~/.nvm/versions/node/v24.14.0   # the copy under nvm's Node
+hash -r                                                        # make the shell forget old paths
+pnpm self-update 12.21.0                                       # update the remaining one
+```
+
+Then `which -a pnpm` shows one path, and `pnpm -v` prints `12.21.0` with no warning.
+
+If `pnpm` is missing entirely, install it with `curl -fsSL https://get.pnpm.io/install.sh | sh -`, open a new terminal, and run `pnpm self-update 12.21.0`.
+
+> When a newer pnpm comes out, `pnpm view pnpm version` shows its number. Upgrade with `pnpm self-update <version>` **and** update `packageManager` in the root `package.json` to the same exact version, so the two always match.
 
 ### 0.2 Save your current work first
 
@@ -152,12 +166,14 @@ ls -a apps/web
 
 ### 2.2 Rename the package
 
-Open `apps/web/package.json` and change the name. Monorepo packages conventionally share a scope (`@turfifa/…`), which makes them easy to tell apart from npm packages:
+Open `apps/web/package.json` and change the name. Monorepo packages conventionally share a scope (`@turfyfa/…`), which makes them easy to tell apart from npm packages:
 
 ```diff
 - "name": "turfifa.com",
-+ "name": "@turfifa/web",
++ "name": "@turfyfa/web",
 ```
+
+> **About the name.** The project is called *Turfyfa* for now, so every internal package uses the `@turfyfa/` scope. To rename it later, find-and-replace `@turfyfa/` → `@turfifa/` across the repo (every `package.json` and every `import … from "@turfyfa/…"`), then run `pnpm install`. The Cloudflare Worker name and the GitHub repo are renamed separately in their dashboards.
 
 ### 2.3 Fix the workspace file
 
@@ -168,22 +184,26 @@ packages:
   - apps/*
   - packages/*
 
-# pnpm 10 blocks install scripts by default. These packages need theirs:
+# pnpm blocks packages' install scripts by default (a security feature).
+# These packages need theirs to work:
 #  - sharp, unrs-resolver: used by Next.js / ESLint
 #  - esbuild, workerd: used by Wrangler (Cloudflare's CLI, added in Part 7)
-onlyBuiltDependencies:
-  - esbuild
-  - sharp
-  - unrs-resolver
-  - workerd
+allowBuilds:
+  esbuild: true
+  sharp: true
+  unrs-resolver: true
+  workerd: true
 ```
 
 What changed and why:
 
 - `frontend` is removed from the list, because `apps/*` now covers the app.
-- The old file listed `sharp` and `unrs-resolver` under **both** `allowBuilds` and `ignoredBuiltDependencies`, which contradict each other. `onlyBuiltDependencies` is the single pnpm 10 setting for this.
+- The old file listed `sharp` and `unrs-resolver` under **both** `allowBuilds` and `ignoredBuiltDependencies`, which contradict each other. `allowBuilds` is the one setting you need: `true` allows a package's install script, `false` blocks it without a warning.
+- `esbuild` and `workerd` are added now so Part 7 installs cleanly.
 
-If a later `pnpm install` prints *"Ignored build scripts: …"*, run `pnpm approve-builds`, pick the listed packages, and they're added for you.
+> Older guides (written for pnpm 10) use `onlyBuiltDependencies` instead. Newer pnpm replaced it with `allowBuilds`, so use `allowBuilds`.
+
+If a later `pnpm install` prints *"Ignored build scripts: …"*, run `pnpm approve-builds`, pick the listed packages, and pnpm writes them into this file in the correct format for you.
 
 ### 2.4 Add a root `.gitignore`
 
@@ -247,7 +267,33 @@ Cloudflare's build system, and version managers like `fnm` and `nvm`, read this 
 
 ## Part 3 — Add Turborepo
 
-**What it does:** Turborepo runs a script (`build`, `lint`, `dev`…) in every package that has it, in the right order, and **caches** the results. If `packages/contracts` hasn't changed, it doesn't rebuild it. With one app it's a small win; with `web` + `api` + `worker` it's a big one.
+### What Turborepo is (and isn't)
+
+pnpm and Turborepo do **two different jobs**, so you use both:
+
+| Job | Tool | Alternatives |
+|---|---|---|
+| Download and link packages (`node_modules`, lockfile, `workspace:*`) | **pnpm**, a package manager | npm, yarn, bun |
+| Run scripts (`build`, `lint`, `test`…) across all packages, in the right order, skipping work that's already done | **Turborepo**, a task runner | Nx, Lerna, or plain `pnpm -r run …` |
+
+Turbo **never installs anything**. It sits on top of the workspace pnpm built. Think of pnpm as the storekeeper who stocks each workshop with parts, and Turbo as the foreman who says "build `contracts` before `web`" and remembers "`contracts` hasn't changed since yesterday, skip it."
+
+A few things that often confuse beginners:
+
+- **It's not tied to Next.js.** Vercel makes both, which is why you see them together, but Turbo runs any script in any JavaScript or TypeScript package, including the NestJS API later.
+- **It has nothing to do with deploying.** Cloudflare (Part 9) builds `apps/web` with its own command and never runs Turbo. There is no Docker for the frontend either. Turbo is for **your laptop** and, later, **CI** (the GitHub Actions checks).
+- **Why not just pnpm?** pnpm can run scripts across packages too (`pnpm -r run build`), but it reruns everything every time. Turbo's addition is **memory**, described next.
+
+**How the cache works:**
+
+1. You run `pnpm build` (which calls `turbo run build`).
+2. For each package, Turbo computes a **fingerprint** (a hash) of its source files, `package.json` and declared env variables.
+3. Has it seen that fingerprint before?
+   - **No:** it really runs `next build`, then saves the result folders and the terminal output.
+   - **Yes:** it skips the work, restores the saved folders and replays the log. You see `>>> FULL TURBO`.
+4. Change one file in `apps/web`, and only `web`'s fingerprint changes, so only `web` rebuilds.
+
+With one app this saves seconds. Once you have `web` + `api` + `worker`, it saves minutes, especially in CI, where `turbo run test --affected` runs tests **only** for the packages a change touched.
 
 ### 3.1 Install it at the root
 
@@ -270,12 +316,6 @@ pnpm add -D -w turbo
       "outputs": [".next/**", "!.next/cache/**", "dist/**"],
       "env": ["API_ORIGIN"]
     },
-    "cf:build": {
-      "dependsOn": ["^build"],
-      "inputs": ["$TURBO_DEFAULT$", ".env*"],
-      "outputs": [".open-next/**"],
-      "env": ["API_ORIGIN"]
-    },
     "lint": {
       "dependsOn": ["^lint"]
     },
@@ -290,12 +330,23 @@ pnpm add -D -w turbo
 }
 ```
 
-How to read it:
+**Every task is cached by default.** You never write anything to turn caching on. `"cache": false` appears only under `dev`, because `pnpm dev` starts a server that runs until you press `Ctrl+C`. It never finishes, so there's no result to save. `build`, `lint` and `check-types` all finish with a result, so Turbo remembers them.
 
-- `"dependsOn": ["^build"]`: before building a package, build the packages **it depends on** (the `^` means "my dependencies"). When `web` imports `@turfifa/contracts`, contracts builds first.
-- `"outputs"`: the folders Turbo saves in its cache. `.next/cache` is excluded because it's large and Next manages it itself.
-- `"env": ["API_ORIGIN"]`: Turbo 2 runs tasks in **strict env mode** and hides environment variables you haven't declared. `NEXT_PUBLIC_*` variables are allowed automatically for Next.js apps, but `API_ORIGIN` (used in Part 6) must be listed here or the build won't see it.
-- `"dev"`: never cached, and `persistent` because it keeps running.
+Line by line:
+
+| Field | Meaning |
+|---|---|
+| `$schema` | Lets your editor autocomplete and check this file. No effect on Turbo. |
+| `ui: "tui"` | A split-screen terminal view when several tasks run at once. Cosmetic. |
+| `tasks` | One entry per script name. The name must match a script in some `package.json` (e.g. `"build"` runs each package's `build` script). |
+| `dependsOn: ["^build"]` | Before running this task in a package, run `build` in the workspace packages **it depends on**. The `^` means "my dependencies": since `web` imports `@turfyfa/contracts`, contracts goes first. (Contracts has no `build` script today, so Turbo simply skips it.) |
+| `inputs` | Which files make up the fingerprint. `$TURBO_DEFAULT$` = every Git-tracked file in the package; `.env*` adds env files, which Git ignores but which should still trigger a rebuild when they change. |
+| `outputs` | Folders saved to the cache and restored on a hit. `.next/**` is the Next build; `!.next/cache/**` excludes Next's own large internal cache; `dist/**` is for packages that compile to `dist/`. |
+| `env: ["API_ORIGIN"]` | Turbo hides environment variables you haven't declared ("strict env mode"). This line passes `API_ORIGIN` (Part 6) through to the build and adds its value to the fingerprint. `NEXT_PUBLIC_*` variables are allowed automatically for Next.js apps. |
+| `cache: false` | Don't save anything (only `dev`). |
+| `persistent: true` | This task keeps running; Turbo shouldn't wait for it to finish. |
+
+**How this file grows:** not much. In Step 1, when `apps/api` arrives, you'll add roughly `test` (cached), `test:int` (integration tests with real Postgres; `cache: false`) and possibly `db:generate`. For the whole project it stays around 30–50 lines.
 
 ### 3.3 Update the root `package.json`
 
@@ -303,9 +354,9 @@ Replace the whole file with:
 
 ```json
 {
-  "name": "turfifa-monorepo",
+  "name": "turfyfa-monorepo",
   "private": true,
-  "packageManager": "pnpm@10.12.4",
+  "packageManager": "pnpm@12.21.0",
   "engines": {
     "node": ">=24"
   },
@@ -314,9 +365,9 @@ Replace the whole file with:
     "build": "turbo run build",
     "lint": "turbo run lint",
     "check-types": "turbo run check-types",
-    "web:dev": "turbo run dev --filter=@turfifa/web",
-    "web:preview": "pnpm --filter @turfifa/web cf:preview",
-    "web:deploy": "pnpm --filter @turfifa/web cf:deploy"
+    "web:dev": "turbo run dev --filter=@turfyfa/web",
+    "web:preview": "pnpm --filter @turfyfa/web cf:preview",
+    "web:deploy": "pnpm --filter @turfyfa/web cf:deploy"
   },
   "devDependencies": {
     "turbo": "<keep the version pnpm wrote in 3.1>"
@@ -373,7 +424,7 @@ Create `packages/config/package.json`:
 
 ```json
 {
-  "name": "@turfifa/config",
+  "name": "@turfyfa/config",
   "version": "0.0.0",
   "private": true,
   "files": ["tsconfig.base.json"]
@@ -407,7 +458,7 @@ Create `packages/contracts/package.json`:
 
 ```json
 {
-  "name": "@turfifa/contracts",
+  "name": "@turfyfa/contracts",
   "version": "0.0.0",
   "private": true,
   "type": "module",
@@ -421,7 +472,7 @@ Create `packages/contracts/package.json`:
     "zod": "^3.25.76"
   },
   "devDependencies": {
-    "@turfifa/config": "workspace:*",
+    "@turfyfa/config": "workspace:*",
     "typescript": "^5"
   }
 }
@@ -437,7 +488,7 @@ Create `packages/contracts/tsconfig.json`:
 
 ```json
 {
-  "extends": "@turfifa/config/tsconfig.base.json",
+  "extends": "@turfyfa/config/tsconfig.base.json",
   "compilerOptions": {
     "module": "esnext",
     "moduleResolution": "bundler",
@@ -465,7 +516,7 @@ export type ContactInput = z.infer<typeof contactInput>;
 ### 4.3 Let the web app use it
 
 ```bash
-pnpm --filter @turfifa/web add @turfifa/contracts@workspace:*
+pnpm --filter @turfyfa/web add @turfyfa/contracts@workspace:*
 ```
 
 Then tell Next.js to compile that package's TypeScript. In `apps/web/next.config.ts`:
@@ -475,7 +526,7 @@ import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
   reactCompiler: true,
-  transpilePackages: ["@turfifa/contracts"],
+  transpilePackages: ["@turfyfa/contracts"],
 };
 
 export default nextConfig;
@@ -486,7 +537,7 @@ export default nextConfig;
 ✅ **Check:** temporarily add this to the top of any page (for example `apps/web/src/app/contact/page.tsx`):
 
 ```ts
-import { contactInput } from "@turfifa/contracts";
+import { contactInput } from "@turfyfa/contracts";
 console.log(contactInput.safeParse({ name: "Sadik", email: "x", message: "hi" }).success);
 ```
 
@@ -515,7 +566,7 @@ These steps keep you inside both.
 ### 5.1 Remove dependencies you don't use
 
 ```bash
-pnpm --filter @turfifa/web remove better-auth
+pnpm --filter @turfyfa/web remove better-auth
 ```
 
 - **`better-auth`**: nothing imports it, and the PRD uses hand-rolled JWT auth (Epic 1). It's dead weight.
@@ -537,7 +588,7 @@ In both files change the import line:
 (Keep whatever names each file imports; only the `from "…"` part changes.) Then:
 
 ```bash
-pnpm --filter @turfifa/web remove framer-motion
+pnpm --filter @turfyfa/web remove framer-motion
 ```
 
 Shipping both would put roughly the same library into your bundle twice.
@@ -661,18 +712,18 @@ Your code currently reads `SERVER_URL`, `REMOTE_SERVER_URL` and `NEXT_PUBLIC_API
 
 ### 6.3 The API proxy (prepared now, switched on later)
 
-As discussed: if the browser calls `turfifa-api.onrender.com` directly from `turfifa-web.workers.dev`, the refresh-token cookie becomes a **third-party cookie**, which Safari blocks. Users would be logged out every 15 minutes. The fix is to let the browser call **your own site** at `/api/...` and have Next.js forward the request to Render.
+As discussed: if the browser calls `turfyfa-api.onrender.com` directly from `turfyfa-web.workers.dev`, the refresh-token cookie becomes a **third-party cookie**, which Safari blocks. Users would be logged out every 15 minutes. The fix is to let the browser call **your own site** at `/api/...` and have Next.js forward the request to Render.
 
 Add this to `apps/web/next.config.ts`. It does nothing until `API_ORIGIN` is set, so it's safe to add now:
 
 ```ts
 import type { NextConfig } from "next";
 
-const apiOrigin = process.env.API_ORIGIN; // e.g. https://turfifa-api.onrender.com
+const apiOrigin = process.env.API_ORIGIN; // e.g. https://turfyfa-api.onrender.com
 
 const nextConfig: NextConfig = {
   reactCompiler: true,
-  transpilePackages: ["@turfifa/contracts"],
+  transpilePackages: ["@turfyfa/contracts"],
 
   async rewrites() {
     if (!apiOrigin) return [];
@@ -707,7 +758,7 @@ git commit -m "chore: env cleanup and API proxy rewrites"
 
 1. Go to <https://dash.cloudflare.com/sign-up> and sign up with email.
 2. Verify your email.
-3. In the dashboard, open **Workers & Pages** once. Cloudflare asks you to choose a **workers.dev subdomain** (e.g. `turfifa`). Your site will live at `https://turfifa-web.<subdomain>.workers.dev`.
+3. In the dashboard, open **Workers & Pages** once. Cloudflare asks you to choose a **workers.dev subdomain** (e.g. `turfifa`). Your site will live at `https://turfyfa-web.<subdomain>.workers.dev`.
 
 The free plan never asks for a card.
 
@@ -736,7 +787,7 @@ This creates or edits the config files for you. Afterwards, **compare each file 
 ```jsonc
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "turfifa-web",
+  "name": "turfyfa-web",
   "main": ".open-next/worker.js",
   "compatibility_date": "2026-10-01",
   "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
@@ -747,7 +798,7 @@ This creates or edits the config files for you. Afterwards, **compare each file 
   "services": [
     {
       "binding": "WORKER_SELF_REFERENCE",
-      "service": "turfifa-web"
+      "service": "turfyfa-web"
     }
   ],
   "observability": {
@@ -756,7 +807,7 @@ This creates or edits the config files for you. Afterwards, **compare each file 
 }
 ```
 
-- `name`: becomes the URL (`turfifa-web.<subdomain>.workers.dev`). The `service` under `services` **must be the same name**.
+- `name`: becomes the URL (`turfyfa-web.<subdomain>.workers.dev`). The `service` under `services` **must be the same name**.
 - `compatibility_date`: which version of Cloudflare's runtime to use. Keep the date `migrate` wrote. If Wrangler ever says the date is "in the future" or unsupported, pick an earlier one.
 - `nodejs_compat`: lets Next.js use Node.js built-ins. **Required.**
 - `observability`: turns on logs and CPU-time charts in the dashboard (needed for Part 8.3).
@@ -780,7 +831,7 @@ const apiOrigin = process.env.API_ORIGIN;
 
 const nextConfig: NextConfig = {
   reactCompiler: true,
-  transpilePackages: ["@turfifa/contracts"],
+  transpilePackages: ["@turfyfa/contracts"],
 
   async rewrites() {
     if (!apiOrigin) return [];
@@ -851,7 +902,7 @@ git commit -m "feat(web): Cloudflare Workers deployment via OpenNext"
 ### 8.1 Log Wrangler in to your account
 
 ```bash
-pnpm --filter @turfifa/web exec wrangler login
+pnpm --filter @turfyfa/web exec wrangler login
 ```
 
 A browser window opens. Click **Allow**.
@@ -866,9 +917,9 @@ At the end you'll see something like:
 
 ```text
 Total Upload: 9214.33 KiB / gzip: 1873.51 KiB
-Uploaded turfifa-web (4.12 sec)
-Deployed turfifa-web triggers
-  https://turfifa-web.<subdomain>.workers.dev
+Uploaded turfyfa-web (4.12 sec)
+Deployed turfyfa-web triggers
+  https://turfyfa-web.<subdomain>.workers.dev
 ```
 
 Open the URL. **Your site is live.** 🎉
@@ -884,17 +935,33 @@ Open the URL. **Your site is live.** 🎉
 **CPU time:**
 
 1. Visit your main pages on the live site a few times each.
-2. Dashboard → **Workers & Pages** → `turfifa-web` → **Observability** (or **Metrics**).
+2. Dashboard → **Workers & Pages** → `turfyfa-web` → **Observability** (or **Metrics**).
 3. Look at **CPU time**. The median should be well below 10 ms. Occasional spikes on the first request after a deploy are normal.
 4. Requests that hit the limit fail with **error 1102**, visible as errors in that same dashboard.
 
 To watch live requests and errors from the terminal:
 
 ```bash
-pnpm --filter @turfifa/web exec wrangler tail
+pnpm --filter @turfyfa/web exec wrangler tail
 ```
 
 If one page keeps hitting 1102, make it static or cached (Part 5.4), or move the heavy part to the browser (`"use client"` + React Query).
+
+---
+
+*Note:*
+You only must push before Part 9, where Cloudflare deploys from GitHub.
+
+One check before pushing: make sure no secret files were committed.
+
+
+git ls-files | grep -iE "\.env|\.dev\.vars"
+The only output should be apps/web/.env.example, or nothing. If .env.local or .dev.vars shows up, untrack it before you push, because anything pushed to GitHub stays in the history:
+
+
+git rm --cached apps/web/.env.local
+git commit -m "chore: untrack env file"
+Then push.
 
 ---
 
@@ -912,7 +979,7 @@ Open a pull request on GitHub, check the diff, and merge it into `main`.
 
 ### 9.2 Connect the repo
 
-1. Dashboard → **Workers & Pages** → `turfifa-web` (it exists because of Part 8) → **Settings** → **Build**.
+1. Dashboard → **Workers & Pages** → `turfyfa-web` (it exists because of Part 8) → **Settings** → **Build**.
 2. **Connect** → choose **GitHub** → authorize Cloudflare → select `SCIC-A03-TURFifa`.
 3. Fill in:
 
@@ -927,14 +994,14 @@ Open a pull request on GitHub, check the diff, and merge it into `main`.
 
 | Name | Value |
 |---|---|
-| `NEXT_PUBLIC_SITE_URL` | `https://turfifa-web.<subdomain>.workers.dev` |
+| `NEXT_PUBLIC_SITE_URL` | `https://turfyfa-web.<subdomain>.workers.dev` |
 | `SKIP_DEPENDENCY_INSTALL` | *(leave unset unless troubleshooting below tells you to)* |
 
 Add `API_ORIGIN` here too once the backend is on Render.
 
 5. **Save**, then trigger a build (push any small commit, or click **Retry build**).
 
-> **Important:** the Worker name in `wrangler.jsonc` (`turfifa-web`) must match the Worker's name in the dashboard, or the build fails with a name-mismatch error.
+> **Important:** the Worker name in `wrangler.jsonc` (`turfyfa-web`) must match the Worker's name in the dashboard, or the build fails with a name-mismatch error.
 
 ### 9.3 Preview builds for branches (optional)
 
@@ -948,14 +1015,15 @@ In the same Build settings you can enable builds for **non-production branches**
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
-| `pnpm install` warns "Ignored build scripts: …" | pnpm 10 blocks install scripts by default | `pnpm approve-builds`, select the packages, re-run `pnpm install` |
+| `pnpm install` warns "Ignored build scripts: …" | pnpm blocks install scripts by default | `pnpm approve-builds`, select the packages (it writes them to `allowBuilds`), re-run `pnpm install` |
+| "pnpm is running through Node.js because the script that installs its native binary was skipped" | More than one pnpm installed, or your global pnpm differs from `packageManager`, so pnpm downloaded a second copy | Keep one pnpm and match the versions (Part 0.1). Harmless in the meantime |
 | `Cannot find module` right after moving to `apps/web` | Old `node_modules` with broken symlinks | `rm -rf node_modules apps/*/node_modules packages/*/node_modules && pnpm install` |
 | Turbo build can't see `API_ORIGIN` | Turbo strict env mode | Add the variable to `"env"` in `turbo.json` (Part 3.2) |
 | Changed a `NEXT_PUBLIC_*` value but the site still shows the old one | It's inlined at build time | Rebuild and redeploy |
 | `Your Worker exceeded the size limit of 3 MiB` | Bundle too big for the free plan | Part 5: remove unused libraries, lazy-load heavy ones, check nothing imports a whole icon set or a large JSON file |
 | Live site shows **error 1102** | A request used more than ~10 ms CPU | Make that page static/cached, or render the heavy part in the browser (Part 5.4) |
 | `pnpm web:preview` works but a page fails only on Cloudflare | Code relies on something Workers don't provide (e.g. writing files to disk) | Check `wrangler tail` for the real error; Workers have no writable file system |
-| Workers Builds can't find pnpm, or installs with the wrong version | Build image didn't pick up `packageManager` | Add build variable `PNPM_VERSION=10.12.4`. If install still fails, set `SKIP_DEPENDENCY_INSTALL=1` and change the build command to `cd ../.. && corepack enable && pnpm install --frozen-lockfile && cd apps/web && pnpm run cf:build` |
+| Workers Builds can't find pnpm, or installs with the wrong version | Build image didn't pick up `packageManager` | Add build variable `PNPM_VERSION=12.21.0` (the same version as `packageManager`). If install still fails, set `SKIP_DEPENDENCY_INSTALL=1` and change the build command to `cd ../.. && corepack enable && pnpm install --frozen-lockfile && cd apps/web && pnpm run cf:build` |
 | Workers Builds uses the wrong Node version | `.node-version` missing | Make sure `.node-version` (Part 2.5) is committed, or add build variable `NODE_VERSION=24` |
 | `compatibility_date` error from Wrangler | Date newer than your Wrangler supports | Use an earlier date in `wrangler.jsonc`, or update Wrangler |
 | Fonts fail during the build | `next/font/google` downloads fonts at build time | Retry the build (usually a temporary network hiccup) |
@@ -965,16 +1033,16 @@ In the same Build settings you can enable builds for **non-production branches**
 
 ## Final checklist
 
-- [ ] App lives in `apps/web`, package name `@turfifa/web`
+- [ ] App lives in `apps/web`, package name `@turfyfa/web`
 - [ ] Root has `turbo.json`, `.gitignore`, `.node-version`, a single `pnpm-lock.yaml`
 - [ ] No `frontend/`, no root `public/`, no tracked `apps/web/dev/`
 - [ ] `pnpm build` passes, and the second run says `FULL TURBO`
 - [ ] `pnpm lint` and `pnpm check-types` pass
-- [ ] `@turfifa/contracts` imports work in the web app
+- [ ] `@turfyfa/contracts` imports work in the web app
 - [ ] `better-auth` and `framer-motion` removed
 - [ ] `.env.example` committed; `.env.local` and `.dev.vars` ignored
 - [ ] `pnpm web:preview` works locally
-- [ ] Live at `https://turfifa-web.<subdomain>.workers.dev`
+- [ ] Live at `https://turfyfa-web.<subdomain>.workers.dev`
 - [ ] Gzip size under 3072 KiB; CPU-time median well under 10 ms
 - [ ] Pushing to `main` redeploys automatically
 

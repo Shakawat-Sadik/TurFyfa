@@ -53,7 +53,7 @@ export default function RootLayout({
       <body className="min-h-full flex flex-col">
         <SmoothScroll>
           <RouteSync />
-          <Navbar className="sticky top-0 z-50" />
+          <Navbar />
           <main className="flex flex-1 flex-col">{children}</main>
           <Footer />
           <Toaster />

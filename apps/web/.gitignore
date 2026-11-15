@@ -1,5 +1,13 @@
 # See https://help.github.com/articles/ignoring-files/ for more about ignoring files.
 
+# Next.js dev logs (Part 1.2)
+/dev/
+
+# Cloudflare / OpenNext (Part 7)
+.open-next
+.wrangler
+.dev.vars
+
 # dependencies
 /node_modules
 /.pnp
