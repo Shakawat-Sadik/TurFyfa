@@ -10,6 +10,7 @@ import {
   Menu, X, LogOut, User, LayoutDashboard, Search, Shield, Sun, Moon, Bell,
 } from 'lucide-react';
 import { useState } from 'react';
+import Link from 'next/link';
 
 export function Navbar() {
   const { user, currentView, navigate, logout, hasActiveMatch, theme, toggleTheme } = useAppStore();
@@ -154,7 +155,7 @@ export function Footer() {
             <h4 className="font-semibold text-sm mb-3">Support</h4>
             <ul className="space-y-2 text-sm text-muted-foreground">
               <li><span className="hover:text-foreground cursor-pointer transition-colors">Help Center</span></li>
-              <li><span className="hover:text-foreground cursor-pointer transition-colors">Contact Us</span></li>
+              <li><span className="hover:text-foreground cursor-pointer transition-colors"> <Link href="/contact">Contact Us</Link> </span></li>
               <li><span className="hover:text-foreground cursor-pointer transition-colors">Terms of Service</span></li>
             </ul>
           </div>

@@ -57,7 +57,7 @@ const DEFAULT_ATTR = 65;
 const registerSchema = z
   .object({
     name: z.string().min(2, 'Name must be at least 2 characters'),
-    email: z.string().email('Enter a valid email address'),
+    email: z.email('Enter a valid email address'),
     role: z.enum(['player', 'turf_manager']),
     phone: z.string().optional(),
     gateways: z.array(z.string()).min(1, 'Select at least one payment gateway'),
@@ -66,7 +66,7 @@ const registerSchema = z
       .array(z.string())
       .min(1, 'Select at least 1 position')
       .max(3, 'Select at most 3 positions'),
-    attributes: z.record(z.number().min(40).max(95)),
+    attributes: z.record(z.string()/* What's up with string? why is it here? */, z.number().min(40).max(95)),
   })
   .refine(
     (data) => {
@@ -76,7 +76,7 @@ const registerSchema = z
       return true;
     },
     {
-      message: 'Please specify your custom payment gateway',
+      error: 'Please specify your custom payment gateway',
       path: ['customGatewayText'],
     },
   );

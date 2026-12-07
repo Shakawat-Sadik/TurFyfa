@@ -7,6 +7,7 @@ import { Input } from '@/components/ui/shadcn-basic/input';
 import { Textarea } from '@/components/ui/textarea';
 import { Label } from '@/components/ui/shadcn-basic/label';
 import { Card, CardContent } from '@/components/ui/card';
+import { contactInputSchema } from "@turfyfa/contracts";
 
 const CONTACT_DETAILS = [
   { icon: Mail, label: 'Email', value: 'hello@turfifa.com', sub: 'For general inquiries' },
@@ -22,6 +23,7 @@ const SOCIALS = [
 ];
 
 export default function Contact() {
+  // console.log(contactInputSchema.safeParse({ name: "Sadik", email: "x", message: "hi" }).success);
   const [form, setForm] = useState({ name: '', email: '', message: '' });
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [submitted, setSubmitted] = useState(false);
