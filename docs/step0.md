@@ -693,10 +693,10 @@ Your current file still describes the old plan (*"Express + Prisma"*) and has Su
 # apps/web/.env.local — local development only, never committed
 
 # Where the NestJS API runs locally (apps/api, later)
-API_ORIGIN=http://localhost:3000
+API_ORIGIN=http://localhost:5000
 
 # Public URL of this site (used for canonical links, emails, etc.)
-NEXT_PUBLIC_SITE_URL=http://localhost:3001
+NEXT_PUBLIC_SITE_URL=http://localhost:3000
 ```
 
 > When `apps/api` exists, it and Next.js can't both use port 3000. Run Next on 3001: change the web `dev` script to `next dev --port 3001`.
@@ -704,8 +704,8 @@ NEXT_PUBLIC_SITE_URL=http://localhost:3001
 Also create `apps/web/.env.example`. It's committed, so the next developer (or future you) knows which variables exist:
 
 ```bash
-API_ORIGIN=http://localhost:3000
-NEXT_PUBLIC_SITE_URL=http://localhost:3001
+API_ORIGIN=http://localhost:5000
+NEXT_PUBLIC_SITE_URL=http://localhost:3000
 ```
 
 Your code currently reads `SERVER_URL`, `REMOTE_SERVER_URL` and `NEXT_PUBLIC_API_BASE_URL` (`src/lib/actions.ts`, `src/lib/api-client.ts`). Leave them for now; they all fall back to `localhost:5000`. You'll switch them to the setup below when you build `apps/api`.

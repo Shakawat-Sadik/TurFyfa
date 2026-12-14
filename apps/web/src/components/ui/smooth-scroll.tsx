@@ -1,15 +1,16 @@
 'use client';
 
 import React, { useEffect, useRef } from 'react';
-import { ReactLenis, useLenis } from 'lenis/react';
-import { frame, cancelFrame } from 'framer-motion';
+import { type LenisRef, ReactLenis, useLenis } from 'lenis/react';
+import { frame, cancelFrame } from 'motion/react';
 
 interface SmoothScrollProps {
   children: React.ReactNode;
 }
 
 export const SmoothScroll: React.FC<SmoothScrollProps> = ({ children }) => {
-  const lenisRef = useRef<any>(null);
+  // const lenisRef = useRef<any>(null);
+  const lenisRef = useRef<LenisRef>(null);
 
   useEffect(() => {
     // Connect Lenis's RequestAnimationFrame (RAF) tick directly 
