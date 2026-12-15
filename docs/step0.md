@@ -877,7 +877,7 @@ Next.js gives every JS and CSS file a unique hashed name, so they can be cached 
   Cache-Control: public,max-age=31536000,immutable
 ```
 
-### 7.6 Try it locally in the real Cloudflare runtime
+### 7.6 Try it locally in the real Cloudflare.open-next runtime
 
 Back at the repo root:
 
@@ -886,7 +886,7 @@ cd ../..
 pnpm web:preview
 ```
 
-This builds the Worker and runs it locally in `workerd`, Cloudflare's actual runtime, usually at <http://localhost:8787>.
+This builds the Worker and runs it locally in `worker`, Cloudflare's actual runtime, usually at <http://localhost:8787>.
 
 ✅ **Check:** click through `/`, `/explore`, `/about`, `/contact`, `/auth/login` and a dashboard page. Things that work in `pnpm web:dev` but break here are Cloudflare-specific; see the troubleshooting table at the end.
 
