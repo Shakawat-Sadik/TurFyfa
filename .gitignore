@@ -1,0 +1,28 @@
+
+# dependencies
+node_modules/
+
+# build output and caches
+.turbo/
+.next/
+.open-next/
+.wrangler/
+dist/
+coverage/
+*.tsbuildinfo
+
+# env files: never commit secrets
+.env
+.env.*
+!.env.example
+.dev.vars
+.dev.vars.*
+
+# editors / OS
+.DS_Store
+.vscode/*
+!.vscode/extensions.json
+
+# personal / tools
+.private/
+.claude/

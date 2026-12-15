@@ -1,0 +1,10 @@
+{
+  "extends": "@turfyfa/config/tsconfig.base.json",
+  "compilerOptions": {
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "target": "es2022",
+    "noEmit": true
+  },
+  "include": ["src"]
+}
