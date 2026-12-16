@@ -1,7 +1,7 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "main": ".open-next/worker.js",
-  "name": "turfyfa-web",
+  "name": "turfyfa",
   "compatibility_date": "2026-12-15",
   "compatibility_flags": [
     // Enable Node.js API
