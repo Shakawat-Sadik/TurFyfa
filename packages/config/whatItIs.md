@@ -1,0 +1,1 @@
+shared eslint · tsconfig · prettier

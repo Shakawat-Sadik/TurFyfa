@@ -14,7 +14,7 @@
 
 ### Scaffold (§1.4)
 
-- [ ] NestJS 12 on Node.js 24 LTS, Express 5 adapter, TypeScript `^6` strict
+- [ ] NestJS 12 on Node.js 26 LTS, Express 5 adapter, TypeScript `^6` strict
 - [ ] ESM project: `"type": "module"`, `"module": "nodenext"`, relative imports end in `.js`, no circular imports
 - [ ] `src/bootstrap.ts` exports `appOptions` and `configureApp(app)`; `main.ts` is three lines on top of them (the §14.6 test harness depends on this)
 - [ ] `appOptions`: `rawBody: true`, `routeResolutionStrategy: "specificity"`, `return503OnClosing: true`
