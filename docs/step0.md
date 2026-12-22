@@ -42,7 +42,7 @@ turfifa.com/
 │   └── contracts/     ← shared Zod schemas (empty for now)
 ├── docs/
 ├── .gitignore         ← new, root level
-├── .node-version      ← tells every tool "use Node 24"
+├── .node-version      ← tells every tool "use Node 26"
 ├── package.json
 ├── pnpm-workspace.yaml
 ├── pnpm-lock.yaml
@@ -58,7 +58,7 @@ turfifa.com/
 ### 0.1 Check your tools
 
 ```bash
-node -v      # should print v24.x
+node -v      # should print v26.x
 pnpm -v      # should print 12.21.0 (the version pinned in the root package.json)
 git --version
 which -a pnpm   # should list exactly ONE path
@@ -256,7 +256,7 @@ Then add these lines to the **end** of `apps/web/.gitignore` (it keeps its own N
 Create a file named `.node-version` at the repo root containing just:
 
 ```text
-24
+26.15.1
 ```
 
 Cloudflare's build system, and version managers like `fnm` and `nvm`, read this file. Without it, Cloudflare may build with a different Node version than you use locally.
@@ -358,7 +358,7 @@ Replace the whole file with:
   "private": true,
   "packageManager": "pnpm@12.21.0",
   "engines": {
-    "node": ">=24"
+    "node": ">=26"
   },
   "scripts": {
     "dev": "turbo run dev",
@@ -1024,7 +1024,7 @@ In the same Build settings you can enable builds for **non-production branches**
 | Live site shows **error 1102** | A request used more than ~10 ms CPU | Make that page static/cached, or render the heavy part in the browser (Part 5.4) |
 | `pnpm web:preview` works but a page fails only on Cloudflare | Code relies on something Workers don't provide (e.g. writing files to disk) | Check `wrangler tail` for the real error; Workers have no writable file system |
 | Workers Builds can't find pnpm, or installs with the wrong version | Build image didn't pick up `packageManager` | Add build variable `PNPM_VERSION=12.21.0` (the same version as `packageManager`). If install still fails, set `SKIP_DEPENDENCY_INSTALL=1` and change the build command to `cd ../.. && corepack enable && pnpm install --frozen-lockfile && cd apps/web && pnpm run cf:build` |
-| Workers Builds uses the wrong Node version | `.node-version` missing | Make sure `.node-version` (Part 2.5) is committed, or add build variable `NODE_VERSION=24` |
+| Workers Builds uses the wrong Node version | `.node-version` missing | Make sure `.node-version` (Part 2.5) is committed, or add build variable `NODE_VERSION=26.15.1` |
 | `compatibility_date` error from Wrangler | Date newer than your Wrangler supports | Use an earlier date in `wrangler.jsonc`, or update Wrangler |
 | Fonts fail during the build | `next/font/google` downloads fonts at build time | Retry the build (usually a temporary network hiccup) |
 | `EPERM` / symlink errors during install | The external "New Volume" drive's file system | Clone the repo into your home folder and work there (Part 0) |
@@ -1033,17 +1033,19 @@ In the same Build settings you can enable builds for **non-production branches**
 
 ## Final checklist
 
-- [ ] App lives in `apps/web`, package name `@turfyfa/web`
-- [ ] Root has `turbo.json`, `.gitignore`, `.node-version`, a single `pnpm-lock.yaml`
-- [ ] No `frontend/`, no root `public/`, no tracked `apps/web/dev/`
-- [ ] `pnpm build` passes, and the second run says `FULL TURBO`
-- [ ] `pnpm lint` and `pnpm check-types` pass
-- [ ] `@turfyfa/contracts` imports work in the web app
+- [x] App lives in `apps/web`, package name `@turfyfa/web`
+- [x] Root has `turbo.json`, `.gitignore`, `.node-version`, a single `pnpm-lock.yaml`
+- [x] No `frontend/`, no root `public/`, no tracked `apps/web/dev/`
+- [x] `pnpm build` passes, and the second run says `FULL TURBO`
+- [x] `pnpm check-types` pass
+- [ ] `pnpm lint` pass 
+- [x] `@turfyfa/contracts` imports work in the web app
 - [ ] `better-auth` and `framer-motion` removed
-- [ ] `.env.example` committed; `.env.local` and `.dev.vars` ignored
-- [ ] `pnpm web:preview` works locally
-- [ ] Live at `https://turfyfa-web.<subdomain>.workers.dev`
-- [ ] Gzip size under 3072 KiB; CPU-time median well under 10 ms
+- [x] `.env.example` committed; `.env.local` and `.dev.vars` ignored
+- [x] `pnpm web:preview` works locally
+- [x] Live at `https://turfyfa.saadiq9x.workers.dev`
+- [x] Gzip size under 3072 KiB
+- [ ] CPU-time median well under 10 ms
 - [ ] Pushing to `main` redeploys automatically
 
 ## What comes next
